@@ -1,0 +1,199 @@
+\documentclass[11pt]{article}
+\usepackage{lmodern}
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath,amssymb,amsthm,hyperref}
+\hypersetup{hidelinks}
+\newtheorem{theorem}{Theorem}
+\newcommand{\Q}{\mathbb Q}
+\newcommand{\hF}{h_{\rm F}}
+\newcommand{\rad}{\operatorname{rad}}
+\title{A single logarithm in the five-contact height estimate}
+\author{The $\mathbb Z\mathbb Q$ Diophantine Project}
+\date{6 December 2026}
+\begin{document}
+\maketitle
+For a reduced rational $a=u/v$, $v>0$, outside $0,1,2401,-343/32$,
+let $M$ be the product of primes $p>76176$ occurring to positive odd
+order in at least one of $v,u,u-v,u-2401v,32u+343v$. Write
+$B_*=\prod_{p\le76176}p$, $R=B_*M$, $C_0=210^{300}$,
+$\mathcal E(n)=\prod_{p\mid n}(1+1/p)$, and
+$h(a)=\log\max(|u|,v)$. All heights of abelian varieties below
+are original stable Faltings heights.
+
+\begin{theorem}
+Under the normalized modular realization of \cite[(LR2)--(LR5)]{source}
+used in \cite{v19},
+\[
+ h(a)\le 67 C_0 R^2\mathcal E(B_*)\log R
+ \le C_2 M^2(1+\log M),\qquad
+ C_2=67 C_0 B_*^2\mathcal E(B_*)\log B_* < 2^{221231}.
+\]
+There is no additional conductor, $abc$, or denominator-mass hypothesis.
+\end{theorem}
+
+\begin{proof}
+The source gives $h(a)\le 2\max(0,\hF(A))+128$.
+Its CM alternative $\hF(A)<854R$ satisfies the assertion.
+Otherwise $A$ is an absolutely simple quaternionic surface, all its
+geometric endomorphisms are defined over the source field $L'$, and
+its compatible system there is two copies of the absolutely
+irreducible representation attached to a primitive weight-two form $f$.
+Its nebentypus $\varepsilon$ has order $s$ a power of two.
+The source gives $[L':\Q]\le1152R$. At $p>7$ the representation
+is tame, the local conductor exponent is at most two, and it is
+zero outside $R$. At $2,3,5,7$ the exponent is below 300.
+These are the local inequalities actually proved immediately before
+(LR5) in \cite{source}.
+
+Let $N$ be the primitive level, $N^*=\operatorname{lcm}(N,M^2)$,
+and $H=\ker\varepsilon$ in $(\mathbb Z/N^*\mathbb Z)^\times$.
+Thus $N^*\le C_0 R^2$ and $\rad(N^*)\mid R$. The kernel of each
+Galois conjugate of the inflated character is also $H$, of index $s$.
+For every subset of the primes of $M$, form the product $\psi$ of
+their quadratic Dirichlet characters $(\cdot/p)$. The resulting
+$2^{\omega(M)}$ characters are distinct, by their conductors.
+For each of the $\varphi(s)$ distinct Galois conjugates of
+$\varepsilon$, choose one coefficient-field conjugate $f^\tau$
+realizing it. This is possible since the Hecke relation in \cite{v19}
+gives $\Q(\zeta_s)\subset E_f$.
+
+Take the primitive twist $f^\tau\otimes\psi$ \cite[\S2]{LW}.
+Its compatible representation is $r_f^\tau\otimes\psi$, by
+agreement away from the levels and Chebotarev. Its central character
+is $\varepsilon^\tau$. At a prime $p\mid M$ use a coefficient prime
+$\ell\ne p$. The new representation is still tame, so its Artin
+conductor exponent is at most its dimension two. Equivalently one uses
+the full Weil--Deligne conductor, including the monodromy term. At all
+other primes the twist is unramified and the conductor is unchanged.
+The conductor of the primitive newform is its level by local
+compatibility as in \cite[(CL2)]{source}. Its level therefore divides
+$N^*$. This argument allows both conductor lowering and oldforms.
+
+All $\varphi(s)2^{\omega(M)}$ specified newforms are distinct. Forms
+with different nebentypus cannot agree. For fixed $\tau$, equality of
+two twists would give an intertwiner from $r_f^\tau$ to its twist by
+their quotient $\chi$. Let $K_\chi$ be the fixed field of $\ker\chi$. On $G_{L'K_\chi}$
+the intertwiner is scalar. Indeed,
+absolute irreducibility on every such finite extension follows from
+Faltings' endomorphism theorem. Indeed the commutant for $V_\ell(A)$
+over $\overline{\Q}_\ell$ is still $M_2$, since all geometric
+endomorphisms are already defined; a reducible semisimple constituent
+in the two identical copies would give a larger commutant.
+The identification also applies to $r_f^\tau$ by the rational
+restricted traces of \cite{v19}. A scalar intertwiner on the full
+vector space between $r_f^\tau$ and $r_f^\tau\otimes\chi$ then forces
+$\chi=1$ on all of $G_\Q$.
+
+Put $L''=L'\prod_{p\mid M}\Q(\sqrt{(-1)^{(p-1)/2}p})$.
+Over $L''$ each specified twist has the same restricted compatible
+system as $r_f$. The same holds for its entire Galois orbit: quadratic
+characters take rational values and all conjugates of $r_f$ agree on
+$G_{L'}$ by \cite{v19}. Every orbit occurs at least once in
+$J_H=\operatorname{Jac}(X_1(N^*)/H)$, via oldform pullback when its
+primitive level is a proper divisor. Indeed its differentials have
+character trivial on $H$. The distinct primitive Galois orbits give
+distinct rational Hecke factors up to isogeny, and their product is an
+isogeny subfactor by the newform decomposition and complete
+reducibility \cite[\S3]{ribet}. An orbit of size $e$ contributes
+over $L''$ a factor isogenous to $A^{e/2}$ by the compatible-trace
+and Faltings argument in \cite{v19}. Summing the sizes of the union
+of orbits counts each distinct form at least once and does not
+count an orbit twice. Thus $J_H$ contains up to $L''$-isogeny
+\[
+ A^m,\qquad m\ge\varphi(s)2^{\omega(M)}/2,\qquad
+ s/m\le4/2^{\omega(M)} .
+\]
+
+The degree of the modular cover is
+$d_H=N^*s\prod_{p\mid N^*}(1+1/p)$.
+Set $T=C_0R^2\mathcal E(B_*)$. Since
+$\mathcal E(M)\le 2^{\omega(M)}$ we get $d_H/m\le4T$.
+The unit-fibre bound and its explicit numerical estimates in
+\cite{v19} apply also to $N^*$, since
+$N^*\le C_0R^2$ and $d_H\le C_0R^2 s\mathcal E(R)<C_0R^3$
+by the source estimate $s\mathcal E(R)<R$. They give
+$H_J=\max(1,\hF(J_H)+3\dim J_H/2)\le8d_H\log R$.
+Moreover $[L'':\Q]\le1152R\,2^{\omega(M)}\le1152R^2$,
+so $\log[L'':\Q]<9\log R$ as in the previous height calculation.
+The dimension-two averaged isogeny lemma of \cite{v19} now gives
+$\hF(A)\le 32T\log R+912\log R\le33T\log R$:
+the logarithm of $32T\log R$ is less than $9\log R$, and
+$32T\log R>\max(1,\log[L'':\Q])$. These are the same upper
+bounds as in \cite{v19}, since $T\le C_0R^2\mathcal E(R)$.
+The geometric inequality gives the claimed $67T\log R$.
+The numerical bound on $C_2$ is exactly the certified constant of
+\cite{v19}.
+\end{proof}
+
+\begin{theorem}
+For the full-family small-support input of \cite[H0--H4]{v22}, let
+\[
+ S=\{2,3,5,7,11,13,17,37,41,2399\},\qquad B=\prod_{p\in S}p
+\]
+and set $C_N=2^{68}3^{16}5^{16}7^4$, $c_0=74712001/10^6$.
+Let $M=M_S(a)$ count the same five contacts outside $S$. Then
+\[
+ h(a)<c_0 C_N (BM)^2\mathcal E(B)\log(BM)
+ < 2^{237} M^2(1+\log M).
+\]
+\end{theorem}
+\begin{proof}
+Repeat the twist construction with $R=BM$ and
+$N^*=\operatorname{lcm}(N,M^2)$. Precisely H0 of \cite{v22}
+gives the original conductor exponents at most $70,18,18,6$ at
+$2,3,5,7$ respectively, and zero or tame of exponent at most two
+elsewhere, with no ramification outside $R$. Hence $N^*\le C_N R^2$.
+H0.3 is a modular-Jacobian bound applicable to this enlarged level
+and its diamond kernel, and H1.3 gives $s\mathcal E(R)<R$.
+The multiplicity just proved yields $d_H/m\le4T$ with
+$T=C_NR^2\mathcal E(B)$. Put $\ell=\log R$ and
+$k_0=9339/1000$. The H4 calculation of $H_J\le k_0 d_H\ell$
+uses only the same bounds $N^*\le C_NR^2$, $d_H<C_NR^3$, $g\le d_H$.
+Thus $X=4k_0T\ell$ dominates $H_J/m$. In H1.1 the original
+field has degree at most $1152 U(R)\le1152R$. Since
+$2^{\omega(M)}\le M$ and $B=1857890364330>1152$, the enlarged
+field has degree less than $R^2$. In particular the required
+$\log[L'':\Q]<2\ell$ still holds. The H4 proof of $\log X<8\ell$
+is valid for this smaller $T$, and $X>\max(1,2\ell)$.
+Apply H3.1 over $L''$ (equivalently the published product argument
+in the next section of \cite{v22}) and then H0.1. Exactly the H4
+bounds give $\hF(A)<X+108\ell$ and
+$h(a)<c_0T\ell$, since
+$216+128/\log B<10^{-6} C_N B^2$.
+The independent CM inequality $\hF(A)<854R$ obeys the same bound
+already at $M=1$ and thereafter by monotonicity of the ratio.
+Finally $c_0C_N B^2\mathcal E(B)\log B<2^{7557/32}<2^{237}$
+by the H4.2 certificate. This derivation uses the underlying
+full-family modular inputs, which are stronger than the numerical
+inequality H4.1 viewed by itself.
+\end{proof}
+
+Omitting another fixed finite set $S$ only changes the constant,
+since $M\le M_S\prod_{p\in S}p$. In particular, if
+$P_LM_S^2\mid |a_0|$ with $P_L$ tending to infinity through the
+permitted fixed coefficient exponents, then for $|a_0|\ge 3$ the
+height is at most $C_S |a_0| (1+\log |a_0|)/P_L$.
+This is smaller by an arbitrarily large fixed factor than the Lucas
+lower bound $(|a_0|-6)\log(|a_0|-3)$ once $L$ and then $|a_0|$ are
+large enough. Constants in other parts of an application must be
+uniform in the chosen exponent.
+
+\begin{thebibliography}{9}
+\bibitem{source} E.~Glazer and contributors, \emph{Diophantine definition
+of the integers in the rationals}, v9, proof of \texttt{o8-height},
+\href{https://github.com/elliotglazer/diophantine-z-q/blob/14e8f601fe0d9173d4a5f084aedc3e07066a7688/manuscripts/quartic_v9.tex}{pinned source}, (CL2), (LR2)--(LR5).
+\bibitem{v22} E.~Glazer and contributors, \emph{$\mathbb Z$ is
+Diophantine in $\mathbb Q$}, Version 22,
+\href{https://github.com/elliotglazer/diophantine-z-q/blob/7521f41d56bedf68b7d37501c13af81c36d4b094/manuscripts/quartic_v22.tex}{pinned manuscript},
+sections H0--H4 and the published product route following H4.
+\bibitem{v19} J.~Brox and contributors, \emph{Multiplicity and contact
+heights}, 10 November 2026,
+\href{../multiplicity_and_contact_heights_20261110_v19.pdf}{v19},
+Sections 1--4, including the explicit height and numerical certificates.
+\bibitem{LW} D.~Loeffler and J.~Weinstein, \emph{On the computation
+of local components of a newform}, Math. Comp. 81 (2012), 1179--1200,
+\href{https://arxiv.org/abs/1008.2796}{Section 2, before Lemma 2.6}.
+\bibitem{ribet} K.~Ribet, \emph{Abelian varieties over $\Q$ and modular
+forms}, \href{https://arxiv.org/abs/alg-geom/9208002}{Section 3}.
+\end{thebibliography}
+\end{document}
