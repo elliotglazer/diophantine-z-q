@@ -91,3 +91,10 @@ The research handoff is a provenance archive with a broader scope than the curat
 [Archive reference inventory](docs/archive-reference-inventory.json) groups the saved PDF references and Isabelle theory files by content hash and records their original paths. It is not a complete license audit of every excerpt in the archive. The corresponding historical manuscript's bibliography, archive source manifests, and original documents should be used to resolve attribution and redistribution terms.
 
 The archive inventory does not establish permission to redistribute every source. Where redistribution is not permitted or remains unresolved, use a reference and source URL instead of a copy. The project's original-work license does not relicense the archive's third-party material.
+
+## Integer-to-rational polynomial compiler
+
+`ZInQKernel/Contrib/H10Reduction.lean` uses the compiler from The Omega Institute's
+trureturing at commit `1441f3643dbae388fc0b90e134bb5677637045d0` through loning's
+port preserved in the Deicyde fork. The file header records the original source
+and adaptation. [Source](https://github.com/the-omega-institute/trureturing/blob/1441f3643dbae388fc0b90e134bb5677637045d0/D5/S0/Computability/Diophantine/IntegerToRational.lean) · [Archived port](https://github.com/Deicyde/diophantine-z-q/blob/717d8e1c90b1f9a271c865de6e094de68a0a1ed4/contrib-upstream/pr150/ZInQKernel/Contrib/H10Reduction.lean) · [Apache 2.0 license](ThirdParty/H10Reduction.LICENSE)
