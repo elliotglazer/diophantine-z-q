@@ -45,7 +45,50 @@ def pressure_totals(proc):
     return totals
 
 
-def snapshot(pid, proc=Path("/proc"), cgroup=Path("/sys/fs/cgroup")):
+def swap_devices(proc):
+    devices = []
+    for line in (proc / "swaps").read_text().splitlines()[1:]:
+        parts = line.split()
+        if len(parts) != 5:
+            raise ValueError("Malformed /proc/swaps row")
+        path, kind, size, used, priority = parts
+        devices.append({"path": path, "type": kind, "size_bytes": int(size) * 1024,
+                        "used_bytes": int(used) * 1024, "priority": int(priority)})
+    return devices
+
+
+def zram_device(device):
+    return device["size_bytes"] > 0 and re.fullmatch(r"/dev/zram[0-9]+", device["path"]) is not None
+
+
+def swap_usage(proc, block):
+    """Keep active swap usage and the RAM used by zram distinct. No device paths in samples."""
+    try:
+        active = [d for d in swap_devices(proc) if d["size_bytes"] > 0]
+    except (OSError, ValueError):
+        return {}
+    if not active or any(not 0 <= d["used_bytes"] <= d["size_bytes"] for d in active):
+        return {}
+    compressed = [d for d in active if zram_device(d)]
+    total = 0
+    # The third mm_stat field includes allocator and metadata overhead.
+    for device in compressed:
+        try:
+            stat = block / Path(device["path"]).name / "mm_stat"
+            used = int(stat.read_text().split()[2])
+            if used < 0:
+                raise ValueError("Negative zram allocation")
+            total += used
+        except (OSError, ValueError, IndexError):
+            total = None  # One missing device makes the combined amount unknown.
+            break
+    return {"active_zram_devices": len(compressed),
+            "zram_swap_used_bytes": sum(d["used_bytes"] for d in compressed),
+            "other_swap_used_bytes": sum(d["used_bytes"] for d in active if not zram_device(d)),
+            "zram_memory_bytes": total}
+
+
+def snapshot(pid, proc=Path("/proc"), cgroup=Path("/sys/fs/cgroup"), block=Path("/sys/block")):
     """KiB for /proc values; cgroup v2 values retain their native byte units."""
     statuses = {}
     if proc.is_dir():
@@ -64,8 +107,9 @@ def snapshot(pid, proc=Path("/proc"), cgroup=Path("/sys/fs/cgroup")):
     processes = []
     for n in sorted(included & statuses.keys()):
         s = statuses[n]
+        metrics = ("VmRSS", "VmHWM", "VmSwap", "RssAnon", "RssFile", "RssShmem")
         processes.append({"pid": n, "name": s.get("Name"),
-                          **{k: number(s.get(k)) for k in ("VmRSS", "VmHWM", "VmSwap")}})
+                          **{k: number(s.get(k)) for k in metrics}})
     host = fields(proc / "meminfo")
     result = {
         "processes": processes,
@@ -75,6 +119,7 @@ def snapshot(pid, proc=Path("/proc"), cgroup=Path("/sys/fs/cgroup")):
         "host_kib": {k: number(host.get(k)) for k in
                      ("MemTotal", "MemAvailable", "SwapTotal", "SwapFree")},
         "host_pressure_total_us": pressure_totals(proc),
+        "host_swap": swap_usage(proc, block),
         "cgroup": {},
     }
     # Use this process's cgroup, not a potentially unrelated cgroup-root limit.
@@ -83,7 +128,7 @@ def snapshot(pid, proc=Path("/proc"), cgroup=Path("/sys/fs/cgroup")):
         relative = next(line[3:] for line in membership if line.startswith("0::"))
         directory = cgroup / relative.lstrip("/")
         result["cgroup"]["path"] = relative
-        for name in ("memory.current", "memory.peak", "memory.max", "memory.swap.current",
+        for name in ("memory.current", "memory.peak", "memory.high", "memory.max", "memory.swap.current",
                      "memory.swap.max", "memory.events"):
             try:
                 result["cgroup"][name] = (directory / name).read_text().strip()
@@ -149,14 +194,7 @@ def swap_record(proc=Path("/proc"), added_path=None, requested_bytes=8 * 1024**3
         raise ValueError("Requested swap size must be a positive integer")
     if allocation == "added" and not added_path:
         raise ValueError("An added-swap record requires its exact path")
-    devices = []
-    for line in (proc / "swaps").read_text().splitlines()[1:]:
-        parts = line.split()
-        if len(parts) != 5:
-            raise ValueError("Malformed /proc/swaps row")
-        path, kind, size, used, priority = parts
-        devices.append({"path": path, "type": kind, "size_bytes": int(size) * 1024,
-                        "used_bytes": int(used) * 1024, "priority": int(priority)})
+    devices = swap_devices(proc)
     active = [d for d in devices if d["size_bytes"] > 0]
     error = None if active else "No active swap device was verified"
     added = next((d for d in active if d["path"] == str(added_path)), None) if added_path else None
@@ -169,6 +207,7 @@ def swap_record(proc=Path("/proc"), added_path=None, requested_bytes=8 * 1024**3
             "additional_path": str(added_path) if added_path else None,
             "additional_verified": added is not None and error is None,
             "active_total_bytes": sum(d["size_bytes"] for d in active),
+            "active_zram_devices": sum(zram_device(d) for d in active),
             "devices": devices, "verified": error is None, "error": error,
             "host_kib": {k: number(v) for k, v in fields(proc / "meminfo").items()
                          if k in {"MemTotal", "MemAvailable", "SwapTotal", "SwapFree"}}}

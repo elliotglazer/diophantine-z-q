@@ -21,9 +21,15 @@ artifact contains the build marker, swap status, samples and timing/resource
 records, without compiled outputs or full compilation logs. It is uploaded
 between the build and audit steps, including partial records after an ordinary
 build failure. A runner lost during the audit therefore leaves the completed
-build evidence. During both compilation and audit, an optional background observer uploads
-resource chunks immediately and then every two minutes after the preceding
-upload finishes. Each finalized artifact has a unique name
+build evidence.
+
+An optional observer uploads a chunk at startup and four more at 15-second
+intervals. When it first sees a nonempty replay memory log, it requests a
+chunk and ten more at 15-second intervals. Outside these windows it waits
+two minutes between attempts. Each delay starts when the previous attempt
+finishes. The observer checks for replay during its ordinary stop polling.
+A probe error leaves the existing schedule in place.
+Each finalized artifact has a unique name
 `kernel-progress-<attempt>-<sequence>` and is downloadable while the kernel
 step is still running. Completed chunks remain if the runner later disappears.
 An ordinary job ending asks for a final chunk. Existing swap, completed-build
@@ -70,6 +76,15 @@ claim that 24 GiB was added. In that case existing active swap must still be
 verified. No active swap, an absent/undersized newly allocated file, or an
 unreadable verification record fails the step. Allocation command failures stay
 failures even if recording succeeds.
+
+The swap record counts active zram devices in `active_zram_devices`. Memory
+samples report logical swap used on zram and other devices in `host_swap`.
+Its `zram_memory_bytes` gives the RAM allocated for active zram devices,
+including allocator overhead. This value is null if any device statistics
+are unavailable. An empty `host_swap` means usage could not be measured.
+Samples include the group's `memory.high` threshold when available. Per-process
+`RssAnon`, `RssFile` and `RssShmem` approximate anonymous, file-backed and
+shared memory in KiB. A file-backed page need not belong to a Lean module.
 
 Compilation defaults to `LEAN_NUM_THREADS=2` for Lake. The audit uses one worker
 to reduce concurrent import/runtime memory demand. Its command passes `lean -j 1`

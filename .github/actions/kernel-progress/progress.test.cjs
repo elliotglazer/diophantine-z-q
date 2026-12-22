@@ -4,7 +4,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const {EventEmitter} = require('node:events');
-const {reportedReuse, snapshot, observe, runUpload, MAX_FILE_BYTES, MAX_UPLOADS, INTERVAL_MS} = require('./progress.cjs');
+const {reportedReuse, snapshot, observe, replayStarted, runUpload, MAX_FILE_BYTES, MAX_UPLOADS, INTERVAL_MS} = require('./progress.cjs');
 function fixture(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kernel-progress-test-'));
   t.after(() => fs.rmSync(root, {recursive:true, force:true}));
@@ -19,6 +19,96 @@ test('first five captures fit in one minute excluding upload time, then return t
     ()=>elapsed>=180000,{sleep: async ms=>{elapsed+=ms;}});
   assert.deepEqual(calls,[[1,0,false],[2,15000,false],[3,30000,false],[4,45000,false],
     [5,60000,false],[6,180000,true]]);
+});
+test('first replay sample wakes the observer once after a long build',async t=>{
+  let now=0;
+  t.mock.method(Date,'now',()=>now);
+  const calls=[];
+  await observe(async (n,last)=>calls.push([now,last]),()=>now>=2701000,{
+    auditSample:()=>now>=2430123,sleep:async ms=>{now+=ms;}
+  });
+  assert.deepEqual(calls.slice(-13),[[2340000,false],
+    ...Array.from({length:11},(_,i)=>[2431000+15000*i,false]),[2701000,true]]);
+});
+test('six hours with a replay burst still allow the final upload under the cap',async t=>{
+  let now=0;
+  t.mock.method(Date,'now',()=>now);
+  const calls=[];
+  // Instant uploads and a replay one poll after a regular capture.
+  await observe(async (n,last)=>calls.push([n,now,last]),()=>now>=21600000,{
+    auditSample:()=>now>=2341000,sleep:async ms=>{now+=ms;}
+  });
+  assert.deepEqual(calls.at(-1),[195,21600000,true]);
+  assert.ok(calls.length < MAX_UPLOADS);
+});
+test('a replay at the normal deadline is included without a duplicate',async t=>{
+  let now=0;
+  t.mock.method(Date,'now',()=>now);
+  const calls=[];
+  await observe(async (n,last)=>calls.push([now,last]),()=>now>=199000,{
+    auditSample:()=>now>=180000,sleep:async ms=>{now+=ms;}
+  });
+  assert.deepEqual(calls.slice(-4),[[60000,false],[180000,false],[195000,false],[199000,true]]);
+});
+test('diagnostic probe errors keep the original cadence',async t=>{
+  let now=0;
+  t.mock.method(Date,'now',()=>now);
+  const calls=[];
+  await observe(async (n,last)=>calls.push([now,last]),()=>now>=182000,{
+    auditSample:()=>{throw new Error('no stream');},sleep:async ms=>{now+=ms;}
+  });
+  assert.deepEqual(calls.slice(-3),[[60000,false],[180000,false],[182000,true]]);
+});
+test('slow uploader cannot overlap, and the global cap applies during replay',async t=>{
+  let now=0,active=0,peak=0;
+  t.mock.method(Date,'now',()=>now);
+  const calls=[];
+  await observe(async (n,last)=>{
+    calls.push(now);
+    peak=Math.max(++active,peak);
+    now+=11000;
+    await Promise.resolve();
+    active--;
+  },()=>false,{maxUploads:7,auditSample:()=>now>=110000,sleep:async ms=>{now+=ms;}});
+  assert.deepEqual(calls,[0,26000,52000,78000,104000,115000,141000]);
+  assert.equal(peak,1);
+});
+test('only nonempty replay sample files signal startup',t=>{
+  const f=fixture(t);
+  const file=path.join(f.source,'kernel-audit-memory.jsonl');
+  assert.equal(replayStarted(f.source),false);
+  fs.writeFileSync(path.join(f.source,'kernel-audit.log'),'ignored');
+  fs.writeFileSync(file,'');
+  assert.equal(replayStarted(f.source),false);
+  fs.writeFileSync(file,'{"step":1');
+  assert.equal(replayStarted(f.source),true);
+  const partial=snapshot(f.source,f.dest(1),{},{});
+  assert.deepEqual(partial.manifest.files,[]);
+  fs.appendFileSync(file,'}\n');
+  const complete=snapshot(f.source,f.dest(2),partial.next,{});
+  assert.deepEqual(complete.manifest.files.map(x=>x.name),['kernel-audit-memory.jsonl']);
+  fs.unlinkSync(file);
+  fs.mkdirSync(file);
+  assert.equal(replayStarted(f.source),false);
+});
+test('stop still wins when a replay sample arrives at the same poll',async t=>{
+  let now=0;
+  t.mock.method(Date,'now',()=>now);
+  const calls=[];
+  await observe(async (n,final)=>calls.push([now,final]),()=>now>=80000,{
+    auditSample:()=>now>=80000,sleep:async ms=>{now+=ms;}
+  });
+  assert.deepEqual(calls.slice(-2),[[60000,false],[80000,true]]);
+});
+test('failed early upload keeps a single schedule and stop remains prompt',async t=>{
+  let now=0;
+  t.mock.method(Date,'now',()=>now);
+  const calls=[];
+  await observe(async (n,final)=>{
+    calls.push([now,final]);
+    if(n===6)throw new Error('simulated upload failure');
+  },()=>now>=99000,{auditSample:()=>now>=80000,sleep:async ms=>{now+=ms;}});
+  assert.deepEqual(calls.slice(-3),[[80000,false],[95000,false],[99000,true]]);
 });
 test('preparation result is diagnostic only, with no raw driver fields',t=>{
   const f=fixture(t), dir=path.join(f.root,'kernel-main-reuse');

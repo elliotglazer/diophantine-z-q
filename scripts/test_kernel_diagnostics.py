@@ -23,17 +23,23 @@ class DiagnosticsTests(unittest.TestCase):
             (group / "job").mkdir(parents=True)
             (proc / "self/cgroup").write_text("0::/job\n")
             (group / "job/memory.current").write_text("4096\n")
+            (group / "job/memory.high").write_text("123456\n")
             (group / "job/memory.events").write_text("oom 0\noom_kill 0\n")
             (proc / "meminfo").write_text("MemAvailable: 8000 kB\nSwapFree: 4000 kB\n")
             for pid, parent, rss in [(20, 1, 100), (21, 20, 200), (22, 21, 300), (99, 1, 9999)]:
                 (proc / str(pid)).mkdir()
                 (proc / str(pid) / "status").write_text(
-                    f"Name:\tlean\nPPid:\t{parent}\nVmRSS:\t{rss} kB\nVmSwap:\t1 kB\n")
+                    f"Name:\tlean\nPPid:\t{parent}\nVmRSS:\t{rss} kB\nVmSwap:\t1 kB\n"
+                    + ("RssAnon:\t30 kB\nRssFile:\t65 kB\nRssShmem:\t5 kB\n" if pid == 20 else ""))
             data = snapshot(20, proc, group)
             self.assertEqual(data["sampled_tree_rss_kib"], 600)
+            fields = ("RssAnon", "RssFile", "RssShmem")
+            self.assertEqual([data["processes"][0][k] for k in fields], [30, 65, 5])
+            self.assertEqual([data["processes"][1][k] for k in fields], [None] * 3)
             self.assertEqual(data["sampled_tree_swap_kib"], 3)
             self.assertEqual(data["host_kib"]["MemAvailable"], 8000)
             self.assertEqual(data["cgroup"]["memory.current"], "4096")
+            self.assertEqual(data["cgroup"]["memory.high"], "123456")
             self.assertEqual([p["pid"] for p in data["processes"]], [20, 21, 22])
 
     def test_missing_metrics_are_unknown(self):
@@ -42,6 +48,50 @@ class DiagnosticsTests(unittest.TestCase):
             self.assertIsNone(data["sampled_tree_rss_kib"])
             self.assertIsNone(data["host_kib"]["MemAvailable"])
             self.assertEqual(data["host_pressure_total_us"], {})
+
+    def test_swap_usage_distinguishes_logical_swap_from_zram_memory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "swaps").write_text(
+                "Filename Type Size Used Priority\n"
+                "/dev/zram0 partition 4000 600 -1\n/dev/zram12 partition 9000 700 -2\n"
+                "/swapfile file 8000 111 -3\n/tmp/zram1 file 100 2 -4\n"
+                "/dev/zram5 partition 0 0 -5\n")
+            for name, used in [("zram0", 204800), ("zram12", 262144)]:
+                (root / name).mkdir()
+                (root / name / "mm_stat").write_text(f"700000 120000 {used} 0 0 0\n")
+            self.assertEqual(swap_record(root)["active_zram_devices"], 2)
+            def sample():
+                return snapshot(99, root, root, root)["host_swap"]
+            self.assertEqual(sample(), {
+                "active_zram_devices": 2, "zram_swap_used_bytes": 1300 * 1024,
+                "other_swap_used_bytes": 113 * 1024, "zram_memory_bytes": 466944})
+            stat = root / "zram12/mm_stat"
+            for bad in ["", "1 2 bad", "1 2 -1"]:
+                stat.write_text(bad)
+                self.assertIsNone(sample()["zram_memory_bytes"])
+                self.assertEqual(sample()["zram_swap_used_bytes"], 1300 * 1024)
+            stat.unlink()
+            self.assertIsNone(sample()["zram_memory_bytes"])
+
+    def test_swap_usage_is_optional_and_rejects_malformed_rows(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            def sample():
+                return snapshot(99, root, root, root)["host_swap"]
+            self.assertEqual(sample(), {})
+            for row in ["", "/dev/zram0 partition 10 -1 -1", "/dev/zram0 partition 1 22 -1"]:
+                (root / "swaps").write_text("Filename Type Size Used Priority\n" + row)
+                self.assertEqual(sample(), {})
+            (root / "swaps").write_text("Filename Type Size Used Priority\nmalformed\n")
+            self.assertEqual(sample(), {})
+            with self.assertRaises(ValueError):
+                swap_record(root)
+            (root / "swaps").write_text("Filename Type Size Used Priority\n/swapfile file 4000 555 -1\n")
+            self.assertEqual(swap_record(root)["active_zram_devices"], 0)
+            self.assertEqual(sample(), {
+                "active_zram_devices": 0, "zram_swap_used_bytes": 0,
+                "other_swap_used_bytes": 555 * 1024, "zram_memory_bytes": 0})
 
     def test_pressure_is_optional_and_reports_only_host_stall_totals(self):
         with tempfile.TemporaryDirectory() as tmp:

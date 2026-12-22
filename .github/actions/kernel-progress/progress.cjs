@@ -5,6 +5,8 @@ const {spawn} = require('node:child_process');
 
 const INTERVAL_MS = 120_000;
 const EARLY_INTERVAL_MS = 15_000;
+const BUILD_UPDATES = 4;
+const REPLAY_UPDATES = 10;
 const UPLOAD_TIMEOUT_MS = 45_000;
 const MAX_UPLOADS = 200; // At most 200 across the job, below the job's 500 limit.
 const MAX_FILE_BYTES = 2 * 1024 * 1024;
@@ -102,23 +104,45 @@ function runUpload(directory, name, {spawnImpl = spawn, timeoutMs = UPLOAD_TIMEO
   });
 }
 
+// A file can be empty between open and the first flushed sample. Probe only
+// its metadata. The usual snapshot rules still exclude partial JSON lines.
+function replayStarted(source) {
+  if (!fs.existsSync(source) || fs.realpathSync(source) !== path.resolve(source)) return false;
+  const file = path.join(source, 'kernel-audit-memory.jsonl');
+  const info = fs.lstatSync(file, {throwIfNoEntry:false});
+  return Boolean(info?.isFile() && info.size > 0);
+}
+
 async function observe(captureAndUpload, stopping, {
-  intervalMs, pollMs = 1000, maxUploads = MAX_UPLOADS,
+  intervalMs, pollMs = 1000, maxUploads = MAX_UPLOADS, auditSample = () => false,
   sleep = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds))
 } = {}) {
+  // The proof replay may start many minutes after the initial build samples.
+  // On its first sample, cover the next 150 seconds plus upload time.
+  let earlyThrough = BUILD_UPDATES, replaySeen = false;
+  function beginReplay(first) {
+    if (replaySeen || intervalMs !== undefined) return false;
+    try { if (!auditSample()) return false; }
+    catch { return false; } // Optional probe, keep the usual cadence on error.
+    replaySeen = true;
+    earlyThrough = first + REPLAY_UPDATES - 1;
+    return true;
+  }
   for (let sequence = 1; sequence <= maxUploads; sequence++) {
     const final = stopping();
+    if (!final) beginReplay(sequence);
     try { await captureAndUpload(sequence, final); }
     catch (error) { console.log('Resource evidence unavailable: '+error.message); }
     if (final) return;
-    // Chunk 001 can precede the first memory sample. Get four early updates,
-    // then keep the existing two-minute cadence and total upload limit.
-    const delay = intervalMs ?? (sequence <= 4 ? EARLY_INTERVAL_MS : INTERVAL_MS);
+    const delay = intervalMs ?? (sequence <= earlyThrough ? EARLY_INTERVAL_MS : INTERVAL_MS);
     const deadline = Date.now() + delay;
-    while (!stopping() && Date.now() < deadline) await sleep(Math.min(pollMs, deadline-Date.now()));
+    while (!stopping() && Date.now() < deadline) {
+      if (beginReplay(sequence + 1)) break;
+      await sleep(Math.min(pollMs, deadline-Date.now()));
+    }
   }
   console.log('Periodic resource upload limit reached; normal final uploads remain.');
 }
 
-module.exports = {reportedReuse, snapshot, runUpload, observe, INTERVAL_MS, MAX_UPLOADS,
+module.exports = {reportedReuse, snapshot, runUpload, replayStarted, observe, INTERVAL_MS, MAX_UPLOADS,
   MAX_FILE_BYTES, MAX_CHUNK_BYTES};
