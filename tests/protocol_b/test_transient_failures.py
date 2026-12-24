@@ -1,4 +1,4 @@
-"""A failed GitHub read is sent again only at finalization, and no write ever is.
+"""A failed GitHub read is sent again only at finalization, and that repeat never sends a write.
 
 Offline. Covers the read repeat of the GitHub client and the read of a run
 that a post-merge dispatch has just returned.
@@ -100,7 +100,7 @@ class ReadRepeat(unittest.TestCase):
         self.assertEqual(len(wire.run(lambda c: c.pages('/issues/1/comments'))), 101)
         self.assertEqual([url.rsplit('page=', 1)[1] for url, _, _ in wire.sent], ['1', '2', '2'])
 
-    def test_no_write_is_ever_sent_again(self):
+    def test_the_repeat_never_sends_a_write(self):
         writes = [('POST', {'body': 'x'}), ('PATCH', {'conclusion': 'success'}), ('PUT', {'sha': tg.HEAD}),
                   ('DELETE', None), ('POST', None), ('GET', {'a body': 'makes it no plain read'})]
         for method, data in writes:
@@ -139,14 +139,17 @@ class ReadRepeat(unittest.TestCase):
         gh, app, errors, _ = tg.run_pipeline()
         self.assertEqual(errors, [])
         self.assertEqual((gh.read_retries, app.read_retries), (2, 2))
+        # The program sets it in one place besides the default of zero: the first lines of
+        # finalization. So routing, admission, preparation and the review never repeat a read.
+        assigned = [line.strip() for line in tg.source.splitlines() if 'read_retries =' in line]
+        self.assertEqual(assigned, ['read_retries = 0', 'gh.read_retries = app.read_retries = len(READ_RETRY_WAITS)'])
+        finalization = tg.source.split('\ndef publish():\n', 1)[1].split('\ndef ', 1)[0]
+        self.assertIn(assigned[1], finalization.split("current = gh.call(f\"/pulls/{state['number']}\")", 1)[0])
 
-    def test_finalization_survives_one_failed_read_and_publishes_the_round(self):
-        """The loss this guards against: one HTTP 503 on a read after both reviews were paid for.
-
-        The review runs on the fakes. Finalization then runs on two real clients
-        whose requests reach the same fakes, and its first read fails once.
-        """
-        gh, app, failed, writes = tg.FakeGH(), tg.FakeApp(), [], []
+    def finalized(self, waits):
+        """The review runs on the fakes. Finalization then runs on two real clients
+        whose requests reach the same fakes, and its first read fails once."""
+        gh, app, failed, writes, errors = tg.FakeGH(), tg.FakeApp(), [], [], []
         fakes = {'fake-gh': gh, 'fake-app': app}
 
         def request(url, headers, method='GET', data=None, **kwargs):
@@ -174,20 +177,32 @@ class ReadRepeat(unittest.TestCase):
                 # So far the check holds the round marker and no result.
                 self.assertNotIn('conclusion', app.final)
                 with patch.object(gate, 'request', side_effect=request), \
+                        patch.object(gate, 'READ_RETRY_WAITS', waits), \
                         patch.object(gate.GitHub, 'text', lambda self, path, ref: gh.text(path, ref)), \
                         patch.object(gate.GitHub, 'pages', lambda self, path: gh.pages(path)), \
                         patch.object(gate.time, 'sleep') as sleep:
-                    gate.publish()
+                    try:
+                        gate.publish()
+                    except Exception as error:
+                        errors.append(error)
         self.assertEqual(failed, ['/pulls/1'])
+        return app, writes, sleep, errors
+
+    def test_finalization_survives_one_failed_read_and_publishes_the_round(self):
+        """The loss this guards against: one HTTP 503 on a read after both reviews were paid for."""
+        app, writes, sleep, errors = self.finalized(gate.READ_RETRY_WAITS)
+        self.assertEqual(errors, [])
         sleep.assert_called_once_with(2)
         self.assertEqual(app.final['conclusion'], 'success')
         self.assertIn(('PATCH', '/check-runs/20'), writes)
 
     def test_without_the_repeat_the_same_failure_loses_the_publication(self):
-        gh, app, errors, _ = tg.run_pipeline(finalize=False)
-        self.assertEqual(errors, [])
-        wire = Wire(refused(503), {'never': 'read'})
-        self.assertEqual(self.failed(wire, lambda c: c.call('/pulls/1'), retries=0).status, 503)
+        app, writes, sleep, errors = self.finalized(())
+        self.assertEqual([error.status for error in errors], [503])
+        sleep.assert_not_called()
+        # Nothing was published: the check still holds the round marker and no result.
+        self.assertNotIn('conclusion', app.final)
+        self.assertEqual(writes, [])
 
 
 class DispatchedRun(unittest.TestCase):
@@ -246,7 +261,7 @@ class DispatchedRun(unittest.TestCase):
         self.assertEqual(receipt['status'], 'accepted')
         self.assertIn('404', receipt['error'])
 
-    def test_any_other_answer_is_final_at_once(self):
+    def test_the_wait_follows_a_404_only(self):
         for status in (403, 500, 503):
             gh = tg.FakeGH()
             gh.complete_merge()
@@ -256,6 +271,25 @@ class DispatchedRun(unittest.TestCase):
                 gate.confirm_and_dispatch(gh, STATE, MERGE)
             sleep.assert_not_called()
             self.assertEqual((len(gh.dispatches), len(reads)), (2, 2))
+
+    def test_in_finalization_the_client_first_repeats_a_failed_read_of_the_run(self):
+        run = {'id': 5}
+        wire = Wire(refused(503), refused(404), urllib.error.URLError('reset'), run)
+        self.assertEqual(wire.run(lambda client: gate.dispatched_run(client, 5)), run)
+        self.assertEqual([method for _, method, _ in wire.sent], ['GET'] * 4)
+        # A wait of the client, the wait after the 404, and a wait of the client again.
+        self.assertEqual(wire.slept, [2, 2, 2])
+        # With the client's repeat off, the same first answer is final.
+        wire = Wire(refused(503), run)
+        with self.assertRaises(gate.RequestError) as raised:
+            wire.run(lambda client: gate.dispatched_run(client, 5), retries=0)
+        self.assertEqual((raised.exception.status, len(wire.sent), wire.slept), (503, 1, []))
+        # Six answers of 404 are awaited at most. The client may have asked up to three times for each.
+        wire = Wire(*([refused(503), refused(503), refused(404)] * 6))
+        with self.assertRaises(gate.RequestError) as raised:
+            wire.run(lambda client: gate.dispatched_run(client, 5))
+        self.assertEqual((raised.exception.status, len(wire.sent)), (404, 18))
+        self.assertEqual(wire.slept, [2, 5, 2, 2, 5, 4, 2, 5, 8, 2, 5, 16, 2, 5, 30, 2, 5])
 
     def test_the_read_itself(self):
         gh = tg.FakeGH()

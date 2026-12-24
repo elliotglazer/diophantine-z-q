@@ -443,8 +443,9 @@ class Record(unittest.TestCase):
         self.refused(lambda r: r['input_binding'].pop('unbound_names'), another_rule)
         for names in ([], ['README.md', 'NOTICE'], ['readme.md'], 'README.md', None):
             self.refused(lambda r, names=names: r['input_binding'].update(unbound_names=names), another_rule)
-        self.refused(lambda r: r.update(input_binding=None), another_rule)
-        self.refused(lambda r: r.update(input_binding=[]), another_rule)
+        # A record without a binding is refused with the reason it always had.
+        self.refused(lambda r: r.update(input_binding=None), 'build inputs differ')
+        self.refused(lambda r: r.update(input_binding=[]), 'build inputs differ')
 
         def as_before(r):
             rows = sorted((e['path'], e['mode'], e['sha']) for e in tree()
@@ -1744,7 +1745,9 @@ class Freshness(unittest.TestCase):
         _, app, errors, state = run_pipeline(gh, provider=provider, mode='live')
         self.assertEqual(app.final['conclusion'], 'success')
         self.assertEqual(len(errors), 1)
-        self.assertIn('is not left to deferred auto-merge', errors[0])
+        # A command started this run, and the same command is what to post again.
+        self.assertTrue(errors[0].endswith('is not left to deferred auto-merge. Post the same command again when the '
+                                           'checks have passed.'), errors[0])
         self.assertEqual(gh.merge_requests, [])
         self.assertIsNone(gh.graphql)
         gh = self.merge_fixture()

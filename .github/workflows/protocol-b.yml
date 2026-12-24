@@ -238,9 +238,10 @@ jobs:
                   return json.loads(raw) if raw else None
 
 
-          # A read that GitHub fails with one of these statuses, or that fails before any
-          # status arrives, may be sent again. The waits are in seconds, one before each
-          # repeat, so one read is sent at most three times.
+          # A read that GitHub fails with one of these statuses, or that ends in an
+          # operating-system error such as a reset connection or a timeout, may be sent
+          # again. The waits are in seconds, one before each repeat, so one read is sent
+          # at most three times.
           READ_RETRY_STATUSES = frozenset({500, 502, 503, 504})
           READ_RETRY_WAITS = (2, 5)
 
@@ -274,7 +275,9 @@ jobs:
                               raise
                           reason = 'HTTP ' + str(error.status)
                       except OSError as error:
-                          # No status arrived: a refused or reset connection, or a timeout.
+                          # An operating-system error in place of an answer: a refused or
+                          # reset connection, or a timeout while the request was sent or
+                          # its answer was read.
                           reason = type(error).__name__
                       log(f'GitHub read failed ({reason}); the same read is sent again after {wait}s')
                       time.sleep(wait)
@@ -1276,11 +1279,16 @@ jobs:
 
               The pull request whose head the completed run built comes first. The same
               rotating window that the unattended lane uses follows, and eight pull
-              requests are looked at in all. Nothing is chosen while a review command or
-              a manual dispatch is queued or running anywhere in the repository, so a
-              carry-over does not race a person's command for the same pull request. A
-              request that GitHub refuses, an answer that is not what was asked for and
-              a spent budget each choose nothing, and the reason is recorded.
+              requests are looked at in all. Nothing is chosen while a run of this
+              workflow that a comment or a manual dispatch started is queued or running
+              anywhere in the repository. That is looked at once, here: it makes a
+              meeting with a person's command rare and does not exclude one.
+
+              This search decides nothing, so any failure in it only means that nothing
+              is chosen in this run: a request that GitHub refuses, an answer that is
+              not what was asked for, a spent budget. The first failure ends the search,
+              also for the pull requests not yet looked at, and its reason is recorded.
+              Only a runner that cannot write that record fails the job.
               """
               gh = OutsideReadBudget(gh, [CARRY_ROUTE_READS])
               try:
@@ -1303,9 +1311,10 @@ jobs:
                       if carry_over_ready(gh, pr, default, app_id, name):
                           record('carry-over-route.json', {'number': pr['number'], 'head': pr['head']['sha']})
                           return pr
-              except (ValueError, RequestError, OSError, KeyError, TypeError) as error:
-                  record('carry-over-route.json', {'error': str(error)})
-                  log('No pull request was chosen for a carry-over: '+str(error))
+              except Exception as error:
+                  reason = type(error).__name__ + ': ' + str(error)
+                  record('carry-over-route.json', {'error': reason})
+                  log('No pull request was chosen for a carry-over: ' + reason)
               return None
 
 
@@ -2059,7 +2068,7 @@ jobs:
               for field in ('built_commit', 'built_tree', 'base_at_run'):
                   need(digest(value.get(field), 40), field)
               recorded = value.get('input_binding')
-              need(isinstance(recorded, dict) and recorded.get('unbound_names') == binding['unbound_names'],
+              need(not isinstance(recorded, dict) or recorded.get('unbound_names') == binding['unbound_names'],
                    'the record binds its inputs by another rule about files named README.md; a new build is needed')
               need(recorded == binding, 'build inputs differ from this head; a new build is needed')
 
@@ -2928,9 +2937,9 @@ jobs:
                   command = body == '/protocol-b review'
                   if not command and not collaborator(gh, pr['user']):
                       outside_receipt(gh, pr)
-                  if os.environ.get('GITHUB_EVENT_NAME') in WAKE_EVENTS and collaborator(gh, pr['user']):
-                      # The routing job chose this pull request for a carry-over. That run
-                      # calls no reviewer, so nobody would read a checker's result.
+                  if carry_over_run(gh, event, pr):
+                      # This run came for a carry-over. It calls no reviewer, so nobody
+                      # would read a checker's result.
                       return
                   files = gh.pages(f'/pulls/{pr["number"]}/files')
                   if len(files) != pr['changed_files']:
@@ -5221,6 +5230,22 @@ jobs:
               return sorted(failed)
 
 
+          def carry_over_run(gh, event, pr):
+              """Whether this run came to the pull request for a carry-over.
+
+              It did when a completed workflow run or the schedule started it, no pull
+              request and no comment is in the event, the run holds no admission record
+              of the unattended lane, and the author has write access. The admission job
+              writes that record and the later jobs of the same run receive it. So a run
+              of the unattended lane is never taken for a carry-over, whatever access its
+              author has by now. main decides such a run as it did before carry-overs
+              existed.
+              """
+              return (os.environ.get('GITHUB_EVENT_NAME') in WAKE_EVENTS and 'pull_request' not in event
+                      and 'comment' not in event and not (OUT / 'outside-admission.json').is_file()
+                      and collaborator(gh, pr['user']))
+
+
           CARRY_CHECKING = ('The gate is checking whether an earlier acceptance carries over to this head. '
                             'No model is called.')
 
@@ -5245,6 +5270,11 @@ jobs:
               return None
 
 
+          def override_command_posted(gh, number):
+              """Whether a comment on the pull request is an override command, whoever wrote it and whichever head it names."""
+              return any(parse_override_command(c.get('body') or '') for c in gh.pages(f'/issues/{number}/comments'))
+
+
           def carried_acceptance(gh, app, pr, name, spend, envelopes, waiting, evidence):
               """The earlier decision whose two reviews this head takes over. A ValueError says why there is none.
 
@@ -5253,8 +5283,9 @@ jobs:
               a completed acceptance under the current policy whose reuse binding holds
               at this head. This adds what a carry-over needs beyond that:
 
-              - no decision recorded for the pull request applied an override, and no
-                comment on it is an override command, whoever wrote it;
+              - no decision that the spend history found for the pull request applied
+                an override, and no comment on it is an override command, whoever wrote
+                it;
               - both reviewers' reviews are reusable, and none has to answer new
                 discussion or an earlier finding first;
               - both come from one decision of this App for this pull request, which
@@ -5269,8 +5300,7 @@ jobs:
 
               need(not spend['overridden'], 'a decision recorded for this pull request applied an override (check '
                    + ', '.join(str(ident) for ident in spend['overridden']) + ')')
-              need(not any(parse_override_command(c.get('body') or '') for c in gh.pages(f"/issues/{pr['number']}/comments")),
-                   'an override command has been posted on this pull request')
+              need(not override_command_posted(gh, pr['number']), 'an override command has been posted on this pull request')
               need(not waiting, 'new discussion or an earlier finding has to be answered by a reviewer first ('
                    + ', '.join(waiting) + ')')
               need(set(envelopes) == set(MODELS), 'the completed reviews of both reviewers cannot be reused for this head as '
@@ -5384,10 +5414,10 @@ jobs:
               spend = review_spend_history(gh, app, pr, name, trusted_ref)
               automatic = 'pull_request' in event and not review_command and not override_command
               # A completed run of Research checks or Headline, or the hourly schedule, brought
-              # the gate to a collaborator's pull request that nobody commented on. Such a run
-              # calls no model. All it can do is carry an earlier acceptance over to this head.
-              carry = (os.environ.get('GITHUB_EVENT_NAME') in WAKE_EVENTS and 'pull_request' not in event
-                       and not review_command and not override_command and collaborator(gh, pr['user']))
+              # the gate to a collaborator's pull request that nobody commented on, and not
+              # through an admission of the unattended lane. Such a run calls no model. All it
+              # can do is carry an earlier acceptance over to this head.
+              carry = carry_over_run(gh, event, pr)
               if carry:
                   waiting = carry_over_waits(gh, pr, default, spend)
                   if waiting:
@@ -5436,6 +5466,10 @@ jobs:
                        'name': name, 'mode': mode, 'policy_ref': os.environ['GITHUB_SHA'], 'default': default,
                        'conclusion': conclusion, 'summary': summary, 'reports': {},
                        'automatic_rounds': spend['automatic_rounds'], 'prior_candidates': spend['candidates']}
+              if carry:
+                  # Nobody asked this run for a review. Finalization adds no
+                  # incomplete-review item to the check it leaves.
+                  state['carry_over_run'] = True
               record('decision.json', state)
               envelopes = {}
               try:
@@ -5630,11 +5664,12 @@ jobs:
                           for family in selected:
                               supplements[family] = envelopes.pop(family)
                       missing = set(MODELS) - set(envelopes)
+                      carried = None
                       if carry:
                           # Before the stops that speak of rounds: a carry-over is no round.
                           try:
-                              state['carried_over'] = carried_acceptance(gh, app, pr, name, spend, envelopes, sorted(supplements),
-                                                                         state.get('owner_lean_evidence'))
+                              carried = carried_acceptance(gh, app, pr, name, spend, envelopes, sorted(supplements),
+                                                           state.get('owner_lean_evidence'))
                           except ValueError as error:
                               state.update(conclusion='action_required', summary=carry_over_refusal(str(error)))
                               record('decision.json', state)
@@ -5667,8 +5702,9 @@ jobs:
                           'text': json.dumps({'schema': 'protocol-b-decisions/v1', 'head': state['head'],
                                               'reports': {}, 'review_round': state['review_round'],
                                               'automatic_rounds': state['automatic_rounds']})}})
-                      gh.call(f'/issues/{number}/comments', 'POST', {'body': ROUND_MARKER + '\n```json\n' +
-                              json.dumps({'check': check['id']}) + '\n```'})
+                      pointer = {'body': ROUND_MARKER + '\n```json\n' + json.dumps({'check': check['id']}) + '\n```'}
+                      if not carry:
+                          gh.call(f'/issues/{number}/comments', 'POST', pointer)
                       if carry and missing:
                           # Not reached while the stop above stands. No reviewer is built for a carry-over.
                           raise ValueError('A carry-over calls no model, and a review is missing; this run stops')
@@ -5773,14 +5809,23 @@ jobs:
                       reconcile_obligations(gh, pr, envelopes, spend['candidates'])
                       accepted, limits = bounded_decision(state, envelopes, current_prior, current_discussion)
                       state['source_access_limitations'] = limits
-                      if carry and not accepted:
-                          # The two reviews no longer meet the requirement, for instance because
-                          # of a comment posted since this run read the discussion.
-                          del state['carried_over']
-                          state.update(conclusion='action_required', summary=carry_over_refusal(
-                              'the reused reviews do not meet the review requirement for this head as it is now'))
-                          record('decision.json', state)
-                          return
+                      if carry:
+                          # The discussion was just read once more. The two reviews may no
+                          # longer meet the requirement, for instance because of a comment
+                          # posted since this run first read it. An override command may
+                          # have been posted since then too.
+                          late = (None if accepted else
+                                  'the reused reviews do not meet the review requirement for this head as it is now')
+                          if late is None and override_command_posted(gh, number):
+                              late = 'an override command has been posted on this pull request'
+                          if late:
+                              state.update(conclusion='action_required', summary=carry_over_refusal(late))
+                              record('decision.json', state)
+                              return
+                          # A later carry-over finds this decision through its pointer. A
+                          # run that carried nothing over leaves none.
+                          gh.call(f'/issues/{number}/comments', 'POST', pointer)
+                          state['carried_over'] = carried
                       if accepted:
                           conclusion = "success"
                           summary = "Both approved reviewers accepted this revision. When either family authored the change, only the other is an outside reviewer. This is informal review, not a formal proof."
@@ -5939,7 +5984,8 @@ jobs:
 
 
           # Seconds to wait before each further read of a run that GitHub has acknowledged
-          # and does not serve yet. Six reads at most, within one minute.
+          # and does not serve yet. Six answers at most are awaited, and the waits add up
+          # to one minute.
           DISPATCH_READ_WAITS = (2, 4, 8, 16, 30)
 
 
@@ -5949,8 +5995,14 @@ jobs:
               GitHub returns the new run's ID with the dispatch and can answer 404 for
               that ID for some seconds afterwards. On 23 December 2026 (UTC) that failed
               the job after three merges that had been made. The dispatch is never sent a
-              second time. Only this read is repeated, and only after a 404. Any other
-              answer, and a 404 after the last wait, is raised as before.
+              second time. This function reads again only after a 404. It raises any
+              other answer, and a 404 after the last wait, as before.
+
+              When finalization made the merge, the client itself first sends a read
+              again that failed in the way READ_RETRY_STATUSES describes, as it does for
+              every read of that step, so this function sees only what remains. A merge
+              command is carried out in the review step. There the client repeats
+              nothing, and this function sees every answer.
               """
               for wait in DISPATCH_READ_WAITS:
                   try:
@@ -5964,7 +6016,12 @@ jobs:
 
 
           def confirm_and_dispatch(gh, state, expected_merge):
-              """Confirm a direct merge once, then dispatch both existing main workflows."""
+              """Confirm a direct merge from one answer, then dispatch both existing main workflows.
+
+              The pull request is not polled until it reads as merged. In finalization
+              the client sends a failed read again, as it does for every read of that
+              step. After a merge command, in the review step, it does not.
+              """
               pr = gh.call(f"/pulls/{state['number']}")
               if pr['head']['sha'] != state['head'] or pr['base']['ref'] != 'main' or state['default'] != 'main':
                   raise RuntimeError('PR head or destination changed before merge confirmation')
@@ -6068,8 +6125,10 @@ jobs:
               elif owner_lean_recorded(state):
                   # GitHub's deferred merge would act later without reading the record again.
                   raise RuntimeError('Merge withheld: required checks are not ready, and an acceptance that rests on '
-                                     'owner-attested Lean evidence is not left to deferred auto-merge. Post the same '
-                                     'command again when the checks have passed.')
+                                     'owner-attested Lean evidence is not left to deferred auto-merge. '
+                                     + ('No command started this carry-over: comment /protocol-b review'
+                                        if state.get('carried_over') else 'Post the same command again')
+                                     + ' when the checks have passed.')
               elif not current.get('auto_merge'):
                   # Only an explicit refusal permits the one readiness recheck. Transport
                   # failures and ambiguous partial GraphQL success are never replayed.
@@ -6307,11 +6366,15 @@ jobs:
               state = json.loads(path.read_text(encoding='utf-8'))
               gh, app = start_clients()
               # From here on a failed read can lose the publication of completed reviews,
-              # so each client sends a failed read again, up to twice. No write is repeated.
+              # so each client sends a failed read again, up to twice. This repeat never
+              # sends a write.
               gh.read_retries = app.read_retries = len(READ_RETRY_WAITS)
               current = gh.call(f"/pulls/{state['number']}")
               candidates = list(state.get('prior_candidates', []))
-              if state['conclusion'] != 'success':
+              if state['conclusion'] != 'success' and not state.get('carry_over_run'):
+                  # Not for a carry-over run, which nobody asked for a review. The check
+                  # it leaves without accepting lists no incomplete-review item, so it
+                  # offers nothing to override.
                   previous = trusted_reports(app, current, state['name'], state['check'])
                   ensure_scope_records(state, previous, candidates)
               reconcile_obligations(gh, current, state['reports'], candidates)
