@@ -363,8 +363,10 @@ What the record covers:
   the proof. The record does not fix the meaning of any other theorem the
   project states, whatever the pull request calls it.
 - `input_binding` names every file under the three folders and the four root
-  files. That is more than the build compiles, so a bound file is not thereby
-  a checked file.
+  files, except files named `README.md`. That is more than the build
+  compiles, so a bound file is not thereby a checked file. A file named
+  `README.md` is not bound: according to the record, the folder that was
+  built held none.
 
 Required scope:
 

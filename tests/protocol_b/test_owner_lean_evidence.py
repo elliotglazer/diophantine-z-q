@@ -290,19 +290,60 @@ class Command(unittest.TestCase):
 
 
 class Binding(unittest.TestCase):
-    BOUND = ROOT_FILES + ('src/ZInQ/HeightBound.lean', 'src/ZInQKernel/Model/A.lean', 'src/README.md',
+    # The fixture tree also has src/README.md, which no record binds.
+    BOUND = ROOT_FILES + ('src/ZInQ/HeightBound.lean', 'src/ZInQKernel/Model/A.lean',
                           'comparator/challenge.lean', 'scripts/lean/verify.sh', 'scripts/lean/inputs.sha256')
 
     def test_counts_every_bound_file_and_nothing_else(self):
         binding = gate.owner_lean_binding(tree())
-        self.assertEqual(set(binding), {'roots', 'root_files', 'files', 'sha256'})
+        self.assertEqual(set(binding), {'roots', 'root_files', 'unbound_names', 'files', 'sha256'})
         self.assertEqual(binding['files'], len(self.BOUND))
         self.assertEqual(binding['roots'], list(gate.OWNER_LEAN_INPUT_ROOTS))
         self.assertEqual(binding['root_files'], list(gate.OWNER_LEAN_INPUT_FILES))
+        self.assertEqual(binding['unbound_names'], ['README.md'])
         for path in self.BOUND:
             self.assertNotEqual(gate.owner_lean_binding(edited(path, sha='0' * 40)), binding, path)
-        for path in ['scripts/other.py', 'README.md', 'docs/x.md', 'research/note.md']:
+        for path in ['scripts/other.py', 'README.md', 'docs/x.md', 'research/note.md', 'src/README.md']:
             self.assertEqual(gate.owner_lean_binding(edited(path, sha='0' * 40)), binding, path)
+
+    def test_a_file_named_readme_md_is_not_bound_and_nothing_like_it_is_left_out(self):
+        self.assertEqual(gate.OWNER_LEAN_UNBOUND_NAMES, ('README.md',))
+        binding = gate.owner_lean_binding(tree())
+        # Present or absent, with any content and either file mode, at any depth of any bound folder.
+        self.assertEqual(gate.owner_lean_binding(without('src/README.md')), binding)
+        self.assertEqual(gate.owner_lean_binding(edited('src/README.md', mode='100755')), binding)
+        for path in ('comparator/README.md', 'scripts/lean/README.md', 'src/ZInQ/README.md', 'src/a/b/c/README.md'):
+            self.assertEqual(gate.owner_lean_binding(tree() + [blob(path)]), binding, path)
+        # The name is exact, and it is the name of the file, not of a folder above it.
+        for path in ('src/readme.md', 'src/Readme.md', 'src/README.MD', 'src/README', 'src/README.md.bak', 'src/README.mdx',
+                     'src/xREADME.md', 'src/ZInQ/README.md.lean', 'src/README.md/A.lean', 'comparator/README.md/notes.txt',
+                     'scripts/lean/README.txt', 'src/README.lean', 'src/NOTICE', 'src/README.md '):
+            changed_binding = gate.owner_lean_binding(tree() + [blob(path)])
+            self.assertEqual(changed_binding['files'], binding['files'] + 1, path)
+            self.assertNotEqual(changed_binding['sha256'], binding['sha256'], path)
+        # A root file with the name is no bound path, and the four bound root files stay bound.
+        self.assertEqual(gate.owner_lean_binding(edited('README.md', sha='0' * 40)), binding)
+        # It is still checked like any other entry before it is left out.
+        for entry in (blob('comparator/README.md', mode='120000'),
+                      {'path': 'scripts/lean/README.md', 'mode': '160000', 'type': 'commit', 'sha': '4' * 40},
+                      blob('src/ZInQ/\nx/README.md'), blob('comparator/README.md', mode='100664'),
+                      blob('comparator/README.md', sha='xyz')):
+            with self.assertRaises(ValueError):
+                gate.owner_lean_binding(tree() + [entry])
+        with self.assertRaisesRegex(ValueError, 'Malformed source tree'):
+            gate.owner_lean_binding(tree() + [blob('comparator/README.md'), blob('comparator/README.md')])
+        # A folder that holds nothing but such a file has no build input.
+        with self.assertRaisesRegex(ValueError, 'no build input at comparator/'):
+            gate.owner_lean_binding([e for e in tree() if not e['path'].startswith('comparator/')]
+                                    + [blob('comparator/README.md')])
+
+    def test_the_repository_has_three_such_files_and_no_list_names_one(self):
+        found = sorted(str(path.relative_to(ROOT)).replace(os.sep, '/') for root in gate.OWNER_LEAN_INPUT_ROOTS
+                       for path in (ROOT / root).rglob('README.md'))
+        self.assertEqual(found, ['comparator/README.md', 'scripts/lean/README.md', 'src/README.md'])
+        listed = [line.split('  ', 1)[1] for line in
+                  (ROOT / 'scripts/lean/inputs.sha256').read_text(encoding='utf-8').splitlines()]
+        self.assertFalse([path for path in listed if path.rsplit('/', 1)[-1] in gate.OWNER_LEAN_UNBOUND_NAMES])
 
     def test_the_hash_is_over_mode_id_and_path_in_path_order(self):
         rows = sorted((e['path'], e['mode'], e['sha']) for e in tree() if e['path'] in self.BOUND)
@@ -319,7 +360,7 @@ class Binding(unittest.TestCase):
 
     def test_every_file_under_a_bound_folder_counts_and_no_lookalike_does(self):
         binding = gate.owner_lean_binding(tree())
-        for path, counted in [('src/ZInQ/README.md', True), ('src/licences/Mathlib/LICENSE', True),
+        for path, counted in [('src/ZInQ/README.md', False), ('src/ZInQ/NOTES.md', True), ('src/licences/Mathlib/LICENSE', True),
                               ('comparator/notes.txt', True), ('scripts/lean/results.txt', True),
                               ('srcs/A.lean', False), ('src.lean', False), ('scripts/leaner/x.py', False),
                               ('scripts/lean.py', False), ('comparator.md', False), ('docs/src/A.lean', False),
@@ -397,6 +438,27 @@ class Record(unittest.TestCase):
         self.refused(lambda r: None, 'build inputs differ', entries=edited('src/ZInQKernel/Model/A.lean', sha='0' * 40))
         self.refused(lambda r: None, 'build inputs differ', entries=edited('openai-math.rev', sha='0' * 40))
         self.refused(lambda r: r['input_binding'].update(excluded=['src/README.md']), 'build inputs differ')
+        # A record made while files named README.md were bound says so by its form.
+        another_rule = 'the record binds its inputs by another rule about files named README.md; a new build is needed'
+        self.refused(lambda r: r['input_binding'].pop('unbound_names'), another_rule)
+        for names in ([], ['README.md', 'NOTICE'], ['readme.md'], 'README.md', None):
+            self.refused(lambda r, names=names: r['input_binding'].update(unbound_names=names), another_rule)
+        # A record without a binding is refused with the reason it always had.
+        self.refused(lambda r: r.update(input_binding=None), 'build inputs differ')
+        self.refused(lambda r: r.update(input_binding=[]), 'build inputs differ')
+
+        def as_before(r):
+            rows = sorted((e['path'], e['mode'], e['sha']) for e in tree()
+                          if e['path'].startswith(gate.OWNER_LEAN_INPUT_ROOTS) or e['path'] in gate.OWNER_LEAN_INPUT_FILES)
+            joined = ''.join(f'{mode} {sha}\t{path}\n' for path, mode, sha in rows).encode()
+            r['input_binding'] = {'roots': list(gate.OWNER_LEAN_INPUT_ROOTS), 'root_files': list(gate.OWNER_LEAN_INPUT_FILES),
+                                  'files': len(rows), 'sha256': hashlib.sha256(joined).hexdigest()}
+            r['build']['staged_tree'] = {'files': len(rows), 'sha256': r['input_binding']['sha256']}
+
+        self.refused(as_before, another_rule)
+        # The staged tree of a build that staged a README.md is not the binding.
+        self.refused(lambda r: r['build']['staged_tree'].update(files=r['input_binding']['files'] + 1),
+                     'build: the staged tree is not exactly the bound inputs')
         self.refused(lambda r: r['input_binding'].update(roots=['src/']), 'build inputs differ')
         self.refused(lambda r: r['input_binding'].update(root_files=['lakefile.toml']), 'build inputs differ')
         self.refused(lambda r: r['input_binding'].pop('root_files'), 'build inputs differ')
@@ -1015,7 +1077,7 @@ class Lane(unittest.TestCase):
                        'Other declarations in the built modules were only compiled',
                        'does not fix the meaning of any other theorem the project states',
                        'a bound file is not thereby a checked file',
-                       'Outside the required scope: the source of pinned fetched libraries, and nothing else',
+                       'Outside the required scope: the source of the pinned fetched library, and nothing else',
                        'accepts it as pinned and unreviewed', 'A changed pin is still a changed file', 'blocks as usual'):
             self.assertIn(phrase, text)
         for phrase in ('reduced_scope', 'exact_sources', 'qualitative/', 'ThirdParty/', 'ZInQKernel/', 'lean/ZInQ/',
@@ -1683,7 +1745,9 @@ class Freshness(unittest.TestCase):
         _, app, errors, state = run_pipeline(gh, provider=provider, mode='live')
         self.assertEqual(app.final['conclusion'], 'success')
         self.assertEqual(len(errors), 1)
-        self.assertIn('is not left to deferred auto-merge', errors[0])
+        # A command started this run, and the same command is what to post again.
+        self.assertTrue(errors[0].endswith('is not left to deferred auto-merge. Post the same command again when the '
+                                           'checks have passed.'), errors[0])
         self.assertEqual(gh.merge_requests, [])
         self.assertIsNone(gh.graphql)
         gh = self.merge_fixture()

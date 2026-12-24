@@ -238,7 +238,20 @@ jobs:
                   return json.loads(raw) if raw else None
 
 
+          # A read that GitHub fails with one of these statuses, or that ends in an
+          # operating-system error such as a reset connection or a timeout, may be sent
+          # again. The waits are in seconds, one before each repeat, so one read is sent
+          # at most three times.
+          READ_RETRY_STATUSES = frozenset({500, 502, 503, 504})
+          READ_RETRY_WAITS = (2, 5)
+
+
           class GitHub:
+              # How many times one failed read is sent again. Zero everywhere except in
+              # finalization, which sets it for its two clients. A lost read there loses
+              # the publication of reviews that were already paid for.
+              read_retries = 0
+
               def __init__(self, repo, token):
                   if not re.fullmatch(r"[\w.-]+/[\w.-]+", repo):
                       raise ValueError("Invalid repository")
@@ -248,7 +261,27 @@ jobs:
                                   "X-GitHub-Api-Version": "2022-11-28"}
 
               def api(self, path, method="GET", data=None):
-                  return request("https://api.github.com" + path, self.headers, method, data)
+                  url = "https://api.github.com" + path
+                  # A GET changes nothing at GitHub, and neither does the one fixed query
+                  # that asks whether a comment was edited. Only those two are repeated.
+                  # Every other request is a write or may be one, and is sent once.
+                  read = ((method == "GET" and data is None)
+                          or (path == '/graphql' and method == 'POST' and comment_edit_lookup(data)))
+                  for wait in READ_RETRY_WAITS[:self.read_retries if read else 0]:
+                      try:
+                          return request(url, self.headers, method, data)
+                      except RequestError as error:
+                          if error.status not in READ_RETRY_STATUSES:
+                              raise
+                          reason = 'HTTP ' + str(error.status)
+                      except OSError as error:
+                          # An operating-system error in place of an answer: a refused or
+                          # reset connection, or a timeout while the request was sent or
+                          # its answer was read.
+                          reason = type(error).__name__
+                      log(f'GitHub read failed ({reason}); the same read is sent again after {wait}s')
+                      time.sleep(wait)
+                  return request(url, self.headers, method, data)
 
               def call(self, path, method="GET", data=None):
                   return self.api("/repos/" + self.repo + path, method, data)
@@ -1164,6 +1197,127 @@ jobs:
                           output.write(f'{key}={value}\n')
 
 
+          # The events that bring the gate to a pull request nobody commented on: a completed
+          # run of Research checks or Headline, and the hourly schedule.
+          WAKE_EVENTS = frozenset({'workflow_run', 'schedule'})
+          # Reads the routing job may spend on choosing a pull request for a carry-over.
+          CARRY_ROUTE_READS = 120
+
+
+          def open_pulls(gh):
+              """Every open pull request, oldest first. A list that cannot be read whole is refused."""
+              pulls = []
+              for page in range(1, 11):
+                  rows = gh.call(f'/pulls?state=open&sort=created&direction=asc&per_page=100&page={page}')
+                  if not isinstance(rows, list):
+                      raise ValueError('Invalid outside wake list')
+                  pulls.extend(rows)
+                  if len(rows) < 100:
+                      return pulls
+              raise ValueError('Outside wake list capacity reached; maintainer attention required')
+
+
+          def wake_window(pulls, now):
+              """Eight pull requests of the list, or all of fewer, from a place that moves on every hour."""
+              if not pulls:
+                  return []
+              offset = (int(now.timestamp())//3600*8) % len(pulls)
+              return (pulls+pulls)[offset:offset+min(8, len(pulls))]
+
+
+          def carry_over_ready(gh, pr, default, app_id, name):
+              """Whether the routing job sends this pull request on for a carry-over. It only reads.
+
+              True for an open, ready pull request against the default branch when all of
+              this holds. Its head has no review check from the required App. A round
+              pointer on it names a recorded decision. Its changed files are listed in
+              full and touch the Lean project. The newest decision a pointer names holds
+              a completed review by each reviewer, each bound to the diff the pull
+              request has now. Every other required check has passed on the head.
+
+              This spares runs that could carry nothing over, and it decides nothing.
+              main reads everything again before it writes, and main alone decides.
+              """
+              head = pr['head']['sha']
+              if pr['state'] != 'open' or pr['draft'] or pr['base']['ref'] != default:
+                  return False
+              if any(c.get('name') == name and (c.get('app') or {}).get('id') == app_id for c in head_checks(gh, head)):
+                  return False
+              pointers = []
+              for comment in gh.pages(f"/issues/{pr['number']}/comments"):
+                  body = comment.get('body') or ''
+                  if not own_comment(gh, comment) or not body.startswith(ROUND_MARKER):
+                      continue
+                  try:
+                      ident = json.loads(body.split('```json\n', 1)[1].split('\n```', 1)[0]).get('check')
+                  except (ValueError, IndexError, AttributeError):
+                      continue
+                  if type(ident) is int and ident > 0:
+                      pointers.append(ident)
+              if not pointers:
+                  return False
+              files = gh.pages(f"/pulls/{pr['number']}/files")
+              if len(files) != pr['changed_files'] or not owner_lean_touched(files):
+                  return False
+              diff = diff_identity(files)
+              saved = gh.call(f'/check-runs/{max(pointers)}')
+              try:
+                  value = json.loads((saved.get('output') or {}).get('text') or '{}')
+              except ValueError:
+                  return False
+              reports = value.get('reports') if isinstance(value, dict) else None
+              if (saved.get('name') != name or (saved.get('app') or {}).get('id') != app_id or diff is None
+                      or not isinstance(reports, dict) or set(reports) != set(MODELS)
+                      or any(not isinstance(r, dict) or r.get('complete') is not True
+                             or (r.get('reuse_binding') or {}).get('diff') != diff for r in reports.values())):
+                  return False
+              return outside_computations_ready(gh, pr, default)
+
+
+          def carry_over_candidate(gh, default, event):
+              """Choose at most one collaborator's pull request for a carry-over, within CARRY_ROUTE_READS reads.
+
+              The pull request whose head the completed run built comes first. The same
+              rotating window that the unattended lane uses follows, and eight pull
+              requests are looked at in all. Nothing is chosen while a run of this
+              workflow that a comment or a manual dispatch started is queued or running
+              anywhere in the repository. That is looked at once, here: it makes a
+              meeting with a person's command rare and does not exclude one.
+
+              This search decides nothing, so any failure in it only means that nothing
+              is chosen in this run: a request that GitHub refuses, an answer that is
+              not what was asked for, a spent budget. The first failure ends the search,
+              also for the pull requests not yet looked at, and its reason is recorded.
+              Only a runner that cannot write that record fails the job.
+              """
+              gh = OutsideReadBudget(gh, [CARRY_ROUTE_READS])
+              try:
+                  if outside_command_running(gh):
+                      return None
+                  app_id = outside_app_id(gh, default)
+                  name = CHECK if os.environ.get('MODE') == 'live' else 'Protocol B / test review'
+                  pulls = open_pulls(gh)
+                  built = (event.get('workflow_run') or {}).get('head_sha')
+                  first = [p for p in pulls if built and p['head']['sha'] == built]
+                  rest = [p for p in wake_window(pulls, datetime.datetime.now(datetime.timezone.utc))
+                          if all(p['number'] != q['number'] for q in first)]
+                  for listed in (first + rest)[:8]:
+                      if (listed.get('draft') or listed['base']['ref'] != default or
+                              not collaborator(gh, listed['user'])):
+                          continue
+                      if os.environ.get('MODE') == 'test' and listed['number'] != int(os.environ.get('TEST_PR', '0')):
+                          continue
+                      pr = gh.call(f'/pulls/{listed["number"]}')
+                      if carry_over_ready(gh, pr, default, app_id, name):
+                          record('carry-over-route.json', {'number': pr['number'], 'head': pr['head']['sha']})
+                          return pr
+              except Exception as error:
+                  reason = type(error).__name__ + ': ' + str(error)
+                  record('carry-over-route.json', {'error': reason})
+                  log('No pull request was chosen for a carry-over: ' + reason)
+              return None
+
+
           def outside_wake_candidate(gh, default, event):
               """Consider a rotating window of eight PRs, with at most 120 API reads.
 
@@ -1183,22 +1337,11 @@ jobs:
                   return None
               app_id = outside_app_id(gh, default)
               # Bound the list independently of per-PR reads. No partial list is admitted.
-              pulls = []
-              for page in range(1, 11):
-                  rows = gh.call(f'/pulls?state=open&sort=created&direction=asc&per_page=100&page={page}')
-                  if not isinstance(rows, list):
-                      raise ValueError('Invalid outside wake list')
-                  pulls.extend(rows)
-                  if len(rows) < 100:
-                      break
-              else:
-                  raise ValueError('Outside wake list capacity reached; maintainer attention required')
+              pulls = open_pulls(gh)
               if not pulls:
                   return None
               now = datetime.datetime.now(datetime.timezone.utc)
-              offset = (int(now.timestamp())//3600*8) % len(pulls)
-              window = (pulls+pulls)[offset:offset+min(8, len(pulls))]
-              for listed in window:
+              for listed in wake_window(pulls, now):
                   if (listed.get('draft') or listed['base']['ref'] != default or
                           collaborator(gh, listed['user'])):
                       continue
@@ -1230,8 +1373,12 @@ jobs:
                   gh = GitHub(os.environ['GITHUB_REPOSITORY'], os.environ['GH_TOKEN'])
                   default = outside_context(gh)
                   event = json.loads(pathlib.Path(os.environ['GITHUB_EVENT_PATH']).read_text(encoding='utf-8'))
-                  if os.environ.get('GITHUB_EVENT_NAME') in {'workflow_run', 'schedule'}:
+                  if os.environ.get('GITHUB_EVENT_NAME') in WAKE_EVENTS:
                       pr = outside_wake_candidate(gh, default, event)
+                      if pr is None:
+                          # No outside pull request is due. A collaborator's Lean pull request
+                          # may have a new head that can take over an earlier acceptance.
+                          pr = carry_over_candidate(gh, default, event)
                       if pr is None:
                           return
                   else:
@@ -1697,12 +1844,19 @@ jobs:
           OWNER_LEAN_COMMAND = '/protocol-b lean-evidence'
           OWNER_LEAN_PROVENANCE = 'owner_attested_local'
           OWNER_LEAN_LIMIT = 48 * 1024
-          # Everything the build reads from the repository: every file under these
+          # Everything the build reads from the repository: the files under these
           # folders, and these files at the root. A record binds all of them, which is
           # more than the build compiles. The attested build runs on a staged tree that
           # holds exactly the bound files, and a record repeats that tree's own hash.
           OWNER_LEAN_INPUT_ROOTS = ('src/', 'comparator/', 'scripts/lean/')
           OWNER_LEAN_INPUT_FILES = ('lakefile.toml', 'lake-manifest.json', 'lean-toolchain', 'openai-math.rev')
+          # A regular file with exactly this name, anywhere under a bound folder, is not
+          # bound. The staged tree must equal the binding, so the folder that was built
+          # held no such file, and a build that needs one fails there. A change to one
+          # therefore needs no new build. Letter case counts: readme.md stays bound. The
+          # name is part of the binding, so a record made when these files were bound
+          # is refused by its form.
+          OWNER_LEAN_UNBOUND_NAMES = ('README.md',)
           # Names at the root that Lake would read and that no record binds: a second
           # build file, the folder the pinned library is fetched into, and the folder
           # of build outputs. A head that tracks one of them is refused until a gate
@@ -1741,9 +1895,10 @@ jobs:
               'declarations it depends on. Other declarations in the built modules were only compiled.',
               'Only a registered theorem was compared with a statement written apart from the proof. The '
               'record does not fix the meaning of any other theorem the project states.',
-              'The files the record binds are more than the files its build compiles.',
+              'The files the record binds are more than the files its build compiles. A file named README.md '
+              'is not bound: according to the record, the folder that was built held none.',
               'What each reviewer read is in that reviewer\'s report. The record removes no file of this '
-              'pull request from the required review scope. The source of pinned fetched libraries is '
+              'pull request from the required review scope. The source of the pinned fetched library is '
               'outside that scope.',
               'Fetched inputs are accepted as pinned and unreviewed, and this record is the admin\'s '
               'acceptance of the pins it names.')
@@ -1764,9 +1919,11 @@ jobs:
               'The record covers each registered theorem and the declarations it depends on. Other '
               'declarations in the built modules were only compiled. Only a registered theorem was '
               'compared with a statement written apart from the proof, so the record does not fix the '
-              'meaning of any other theorem the project states. input_binding names every file under '
-              'the three folders and the four root files, which is more than the build compiles, so a '
-              'bound file is not thereby a checked file. '
+              'meaning of any other theorem the project states. input_binding names the four root files '
+              'and every file under the three folders except files named README.md. That is more than '
+              'the build compiles, so a bound file is not thereby a checked file. A file named README.md '
+              'is not bound: the record attests a build in a folder that held none. A changed README.md '
+              'is still a changed file under item (4). '
               'Required scope in this lane: (1) Read every '
               'registered statement file the record names, at the default branch, and decide whether '
               'it states the theorem that the PR and its documents claim, including each definition it '
@@ -1785,8 +1942,8 @@ jobs:
               'library by its commit and by the hash of an inventory of its files. The owner accepts '
               'it as pinned and unreviewed, and the summary discloses that. Say which pinned sources '
               'you inspected. An uninspected source of the pinned fetched library is neither a blocking '
-              'finding nor unread required scope. Outside the required scope: the source of pinned '
-              'fetched libraries, and nothing else. The record attests an '
+              'finding nor unread required scope. Outside the required scope: the source of the pinned '
+              'fetched library, and nothing else. The record attests an '
               'offline unprivileged build on a staged tree that held exactly the bound files, and a '
               'separate clean verifier that never held candidate code. '
               'If the '
@@ -1855,8 +2012,13 @@ jobs:
 
 
           def owner_lean_binding(entries):
-              """One hash over every build input in complete Git tree listings."""
-              lines = {}
+              """One hash over every build input in complete Git tree listings.
+
+              A regular file named README.md under a bound folder is checked like every
+              other entry and then left out, as OWNER_LEAN_UNBOUND_NAMES says. A link or
+              a submodule with that name is refused like any other.
+              """
+              lines, seen = {}, set()
               for item in entries:
                   path = item.get('path', '')
                   if not (path.startswith(OWNER_LEAN_INPUT_ROOTS) or path in OWNER_LEAN_INPUT_FILES):
@@ -1868,8 +2030,11 @@ jobs:
                   if item.get('type') != 'blob':
                       continue
                   if (item.get('mode') not in ('100644', '100755') or not isinstance(item.get('sha'), str)
-                          or not re.fullmatch('[0-9a-f]{40}', item['sha']) or path in lines):
+                          or not re.fullmatch('[0-9a-f]{40}', item['sha']) or path in seen):
                       raise ValueError('Malformed source tree for Lean evidence: '+path)
+                  seen.add(path)
+                  if path.rsplit('/', 1)[-1] in OWNER_LEAN_UNBOUND_NAMES:
+                      continue
                   lines[path] = f"{item['mode']} {item['sha']}\t{path}\n"
               missing = [name for name in OWNER_LEAN_INPUT_FILES if name not in lines]
               missing += [root for root in OWNER_LEAN_INPUT_ROOTS if not any(path.startswith(root) for path in lines)]
@@ -1878,6 +2043,7 @@ jobs:
                                    +'. A gate change must name the Lean inputs first.')
               joined = ''.join(lines[path] for path in sorted(lines)).encode()
               return {'roots': list(OWNER_LEAN_INPUT_ROOTS), 'root_files': list(OWNER_LEAN_INPUT_FILES),
+                      'unbound_names': list(OWNER_LEAN_UNBOUND_NAMES),
                       'files': len(lines), 'sha256': hashlib.sha256(joined).hexdigest()}
 
 
@@ -1901,7 +2067,10 @@ jobs:
               need(type(value.get('pull_request')) is int and value['pull_request'] == number, 'another pull request')
               for field in ('built_commit', 'built_tree', 'base_at_run'):
                   need(digest(value.get(field), 40), field)
-              need(value.get('input_binding') == binding, 'build inputs differ from this head; a new build is needed')
+              recorded = value.get('input_binding')
+              need(not isinstance(recorded, dict) or recorded.get('unbound_names') == binding['unbound_names'],
+                   'the record binds its inputs by another rule about files named README.md; a new build is needed')
+              need(recorded == binding, 'build inputs differ from this head; a new build is needed')
 
               recorded = value.get('pins')
               need(isinstance(recorded, dict), 'pins')
@@ -2170,12 +2339,13 @@ jobs:
 
 
           def owner_lean_changed_files(gh, head, base, files):
-              """The list of changed files gives, for the files a record binds, what differs between base and head.
+              """The list of changed files gives, for the Lean project, what differs between base and head.
 
               Reviewers are given GitHub's list of the pull request's changed files.
               GitHub can serve another list while a run reads it, and the two commits
-              cannot change. Every bound folder and root file is listed here at both.
-              The bound files that differ must be exactly the ones the list gives as
+              cannot change. Every bound folder and root file is listed here at both,
+              with the files named README.md that no record binds.
+              The files that differ must be exactly the ones the list gives as
               added or changed, each with the content this head has. The files that
               the base has and the head lacks must be exactly the ones it gives as
               removed, or as the earlier name of a renamed file. A list read for
@@ -2284,7 +2454,7 @@ jobs:
               if len(reason) > 2000:
                   reason = reason[:2000]+' [shortened; the job log has the rest]'
               notice = ('Withdrawn at a merge. '+reason.rstrip('.')+'. This check no longer accepts the head, and this '
-                        'run merged nothing. A new acceptance needs a valid record and a new review command.')
+                        'run merged nothing. A new acceptance of this head needs a valid record and a new review command.')
               summary = notice+'\n'+(output.get('summary') or '')
               if len(summary.encode()) > 60_000:
                   # Never cut the earlier summary short; the decisions stay in the text below.
@@ -2767,6 +2937,10 @@ jobs:
                   command = body == '/protocol-b review'
                   if not command and not collaborator(gh, pr['user']):
                       outside_receipt(gh, pr)
+                  if carry_over_run(gh, event, pr):
+                      # This run came for a carry-over. It calls no reviewer, so nobody
+                      # would read a checker's result.
+                      return
                   files = gh.pages(f'/pulls/{pr["number"]}/files')
                   if len(files) != pr['changed_files']:
                       raise ValueError('Incomplete changed-file list')
@@ -4852,6 +5026,7 @@ jobs:
                                  'review_profile': state.get('review_profile'),
                                  'lean_kernel_provenance': lean_provenance(state),
                                  'owner_lean_provenance': owner_lean_provenance(state),
+                                 'carried_over': state.get('carried_over'),
                                  'paid_rounds': state.get('paid_rounds', 0),
                                  'source_access_limitations': limits,
                                  'scope_overrides': state.get('scope_overrides', []),
@@ -4980,7 +5155,7 @@ jobs:
                       raise ValueError('Prior review check pagination incomplete; no model call')
               for ident in sorted(pointers - checks.keys()):
                   checks[ident] = app.call(f'/check-runs/{ident}')
-              rounds, paid_rounds, completed, candidates, shown = set(), set(), [], [], []
+              rounds, paid_rounds, completed, candidates, shown, overridden = set(), set(), [], [], [], set()
               for check in checks.values():
                   if (check['name'] != name or (check.get('app') or {}).get('id') != int(os.environ['APP_ID'])):
                       continue
@@ -4993,6 +5168,10 @@ jobs:
                       continue
                   if value.get('schema') != 'protocol-b-decisions/v1' or value.get('head') != check['head_sha']:
                       continue
+                  if value.get('overrides') or value.get('scope_overrides'):
+                      # A decision that set a finding or an unread scope aside. Nothing is
+                      # carried over on a pull request that has one.
+                      overridden.add(check['id'])
                   marker = value.get('review_round') or {}
                   if marker.get('number') == pr['number'] and marker.get('started') is True:
                       paid_rounds.add((str(marker['run']), str(marker['attempt'])))
@@ -5025,7 +5204,7 @@ jobs:
               return {'automatic_rounds': len(rounds), 'paid_rounds': len(paid_rounds),
                       'completed_check': max(completed, key=lambda c: c['id']) if completed else None,
                       'newest_check': max(shown, key=lambda c: c['id']) if shown else None,
-                      'candidates': candidates}
+                      'candidates': candidates, 'overridden': sorted(overridden)}
 
 
           def failed_computation_checks(gh, head, default):
@@ -5049,6 +5228,126 @@ jobs:
                   if statuses.get(name.casefold(), {}).get('state') in {'error', 'failure'}:
                       failed.add(name)
               return sorted(failed)
+
+
+          def carry_over_run(gh, event, pr):
+              """Whether this run came to the pull request for a carry-over.
+
+              It did when a completed workflow run or the schedule started it, no pull
+              request and no comment is in the event, the run holds no admission record
+              of the unattended lane, and the author has write access. The admission job
+              writes that record and the later jobs of the same run receive it. So a run
+              of the unattended lane is never taken for a carry-over, whatever access its
+              author has by now. main decides such a run as it did before carry-overs
+              existed.
+              """
+              return (os.environ.get('GITHUB_EVENT_NAME') in WAKE_EVENTS and 'pull_request' not in event
+                      and 'comment' not in event and not (OUT / 'outside-admission.json').is_file()
+                      and collaborator(gh, pr['user']))
+
+
+          CARRY_CHECKING = ('The gate is checking whether an earlier acceptance carries over to this head. '
+                            'No model is called.')
+
+
+          def carry_over_waits(gh, pr, default, spend):
+              """Why a carry-over run writes nothing about this head now, or None when it may decide.
+
+              A head is decided this way at most once: any review check on it ends the
+              matter, whatever that check says. A pull request outside the Lean lane is
+              left alone. Until every other required check has passed nothing is
+              written, so a later run can still decide.
+              """
+              if spend['newest_check'] is not None:
+                  return 'this head already has a review check'
+              files = gh.pages(f"/pulls/{pr['number']}/files")
+              if len(files) != pr['changed_files']:
+                  return 'GitHub omitted changed files'
+              if not owner_lean_touched(files):
+                  return 'the pull request changes nothing of '+OWNER_LEAN_LANE_NAMES
+              if not other_required_checks_passed(gh, pr['head']['sha'], default):
+                  return 'another required check has not passed on this head'
+              return None
+
+
+          def override_command_posted(gh, number):
+              """Whether a comment on the pull request is an override command, whoever wrote it and whichever head it names."""
+              return any(parse_override_command(c.get('body') or '') for c in gh.pages(f'/issues/{number}/comments'))
+
+
+          def carried_acceptance(gh, app, pr, name, spend, envelopes, waiting, evidence):
+              """The earlier decision whose two reviews this head takes over. A ValueError says why there is none.
+
+              Called where no model may be called. The reviews in envelopes were chosen
+              by reusable_reports as a review command would choose them, so each one is
+              a completed acceptance under the current policy whose reuse binding holds
+              at this head. This adds what a carry-over needs beyond that:
+
+              - no decision that the spend history found for the pull request applied
+                an override, and no comment on it is an override command, whoever wrote
+                it;
+              - both reviewers' reviews are reusable, and none has to answer new
+                discussion or an earlier finding first;
+              - both come from one decision of this App for this pull request, which
+                applied no override and used a Lean record;
+              - the record read now for this head is that same record with the same
+                inputs: every field of its identity agrees except the head and the base
+                of the pull request, which a merge of the default branch changes.
+              """
+              def need(condition, reason):
+                  if not condition:
+                      raise ValueError(reason)
+
+              need(not spend['overridden'], 'a decision recorded for this pull request applied an override (check '
+                   + ', '.join(str(ident) for ident in spend['overridden']) + ')')
+              need(not override_command_posted(gh, pr['number']), 'an override command has been posted on this pull request')
+              need(not waiting, 'new discussion or an earlier finding has to be answered by a reviewer first ('
+                   + ', '.join(waiting) + ')')
+              need(set(envelopes) == set(MODELS), 'the completed reviews of both reviewers cannot be reused for this head as '
+                   'they are. Reusable now: ' + (', '.join(sorted(envelopes)) or 'none'))
+              sources = {envelope['reuse_check'] for envelope in envelopes.values()}
+              need(len(sources) == 1, 'the two reusable reviews are saved in different decisions')
+              ident = sources.pop()
+              check = app.call(f'/check-runs/{ident}')
+              try:
+                  saved = json.loads((check.get('output') or {}).get('text') or '{}')
+              except ValueError:
+                  saved = None
+              need(isinstance(saved, dict) and check.get('id') == ident and check.get('name') == name
+                   and (check.get('app') or {}).get('id') == int(os.environ['APP_ID'])
+                   and check.get('status') == 'completed' and saved.get('schema') == 'protocol-b-decisions/v1'
+                   and saved.get('head') == check.get('head_sha') and saved.get('number') == pr['number'],
+                   'the earlier decision is not a completed decision of this App for this pull request')
+              need(not saved.get('overrides') and not saved.get('scope_overrides'), 'the earlier decision applied an override')
+              before = saved.get('owner_lean_provenance')
+              need(isinstance(before, dict) and not before.get('exact_sources'),
+                   'the earlier decision used no Lean record that can be compared with this head\'s')
+
+              def unmoved(value):
+                  return {key: item for key, item in owner_lean_identity(value).items() if key not in ('head', 'base')}
+
+              need(evidence and unmoved(before) == unmoved(evidence),
+                   'the Lean record, or the build inputs it names, are not the ones the earlier decision used')
+              return {'check': ident, 'head': check['head_sha']}
+
+
+          def carry_over_refusal(reason):
+              return ('No acceptance was carried over to this head: ' + reason.rstrip('.') + '. No model was called. '
+                      'The gate does not decide this head again by itself. A collaborator may comment /protocol-b review.')
+
+
+          def carry_over_notice(carried):
+              """The one statement shown wherever a decision was carried over.
+
+              It can stand below the reason of a later failure or withdrawal, so it
+              speaks of the run that decided and stays true there.
+              """
+              return ('Carry-over: no model was called for this head. Both completed reviews are saved in check '
+                      + str(carried['check']) + ', which decided head ' + carried['head'] + '. This run reused them '
+                      'because their reuse binding held at this head: the pull request\'s diff and the repository '
+                      'passages the reviewers read were unchanged. The Lean record this run read was the one that '
+                      'decision used, and it named the same build inputs. What the default branch brought in outside '
+                      'this pull request\'s diff was not reviewed here.')
 
 
           def main():
@@ -5114,6 +5413,16 @@ jobs:
               run_url = f"https://github.com/{gh.repo}/actions/runs/{os.environ['GITHUB_RUN_ID']}"
               spend = review_spend_history(gh, app, pr, name, trusted_ref)
               automatic = 'pull_request' in event and not review_command and not override_command
+              # A completed run of Research checks or Headline, or the hourly schedule, brought
+              # the gate to a collaborator's pull request that nobody commented on, and not
+              # through an admission of the unattended lane. Such a run calls no model. All it
+              # can do is carry an earlier acceptance over to this head.
+              carry = carry_over_run(gh, event, pr)
+              if carry:
+                  waiting = carry_over_waits(gh, pr, default, spend)
+                  if waiting:
+                      log('No carry-over is decided now and nothing was written: '+waiting+'.')
+                      return
               stale_completed, cached_history_error = None, None
               if automatic and spend['completed_check']:
                   try:
@@ -5149,7 +5458,7 @@ jobs:
               # runner is cancelled, times out, or is lost. Finalization replaces this.
               check = app.call("/check-runs", "POST", {"name": name, "head_sha": pr["head"]["sha"],
                               "status": "completed", "conclusion": "action_required", "details_url": run_url,
-                              "output": {"title": "Review not yet accepted", "summary": "The review is running. Only completed acceptance can replace this blocked state."}})
+                              "output": {"title": "Review not yet accepted", "summary": (CARRY_CHECKING if carry else "The review is running.") + " Only completed acceptance can replace this blocked state."}})
               if check['app']['id'] != int(os.environ['APP_ID']):
                   raise ValueError('Check was not created by the configured dedicated App')
               conclusion, summary = "failure", "Review did not finish. See the workflow log."
@@ -5157,6 +5466,10 @@ jobs:
                        'name': name, 'mode': mode, 'policy_ref': os.environ['GITHUB_SHA'], 'default': default,
                        'conclusion': conclusion, 'summary': summary, 'reports': {},
                        'automatic_rounds': spend['automatic_rounds'], 'prior_candidates': spend['candidates']}
+              if carry:
+                  # Nobody asked this run for a review. Finalization adds no
+                  # incomplete-review item to the check it leaves.
+                  state['carry_over_run'] = True
               record('decision.json', state)
               envelopes = {}
               try:
@@ -5334,10 +5647,11 @@ jobs:
                       qualified = ('\n' + owner_lean_disclosure(state['owner_lean_evidence'])
                                    if state.get('owner_lean_evidence') else '')
                       gh.call(f'/issues/{number}/comments', 'POST', {'body': summary + qualified + findings_summary(envelopes)})
-                  elif change_class == "editorial" and not prior and not state.get('outside_admission'):
+                  elif not carry and change_class == "editorial" and not prior and not state.get('outside_admission'):
                       conclusion, summary = "success", "Editorial change under the path/diff rule; author declared no mathematical change. No model review."
                   else:
-                      envelopes = reusable_reports(gh, pr, files, spend['candidates'], explicit_review=review_command, overrides=overrides, policy=trusted_ref)
+                      # A carry-over chooses the reviews as a review command would.
+                      envelopes = reusable_reports(gh, pr, files, spend['candidates'], explicit_review=review_command or carry, overrides=overrides, policy=trusted_ref)
                       record('review-reuse.json', {f: {'original_head': e['head'], 'effective_head': pr['head']['sha'],
                               'check': e['reuse_check'], 'run': e['run'], 'attempt': e['attempt']} for f, e in envelopes.items()})
                       supplements = {}
@@ -5350,6 +5664,16 @@ jobs:
                           for family in selected:
                               supplements[family] = envelopes.pop(family)
                       missing = set(MODELS) - set(envelopes)
+                      carried = None
+                      if carry:
+                          # Before the stops that speak of rounds: a carry-over is no round.
+                          try:
+                              carried = carried_acceptance(gh, app, pr, name, spend, envelopes, sorted(supplements),
+                                                           state.get('owner_lean_evidence'))
+                          except ValueError as error:
+                              state.update(conclusion='action_required', summary=carry_over_refusal(str(error)))
+                              record('decision.json', state)
+                              return
                       if (missing and not review_command and state['review_profile']['name'] in {'light', 'lean'}
                               and spend['paid_rounds'] >= 1):
                           state.update(conclusion='action_required', summary=
@@ -5371,15 +5695,19 @@ jobs:
                       state['paid_rounds'] += int(bool(missing))
                       state['review_round'] = {'number': number, 'run': os.environ['GITHUB_RUN_ID'],
                                                'attempt': os.environ['GITHUB_RUN_ATTEMPT'], 'started': bool(missing),
-                                               'trigger': 'automatic' if automatic else 'command'}
+                                               'trigger': 'carry-over' if carry else 'automatic' if automatic else 'command'}
                       record('decision.json', state)
                       app.call(f"/check-runs/{check['id']}", 'PATCH', {'output': {
-                          'title': 'Review not yet accepted', 'summary': f"Review running. Automatic rounds: {state['automatic_rounds']}/4.",
+                          'title': 'Review not yet accepted', 'summary': CARRY_CHECKING if carry else f"Review running. Automatic rounds: {state['automatic_rounds']}/4.",
                           'text': json.dumps({'schema': 'protocol-b-decisions/v1', 'head': state['head'],
                                               'reports': {}, 'review_round': state['review_round'],
                                               'automatic_rounds': state['automatic_rounds']})}})
-                      gh.call(f'/issues/{number}/comments', 'POST', {'body': ROUND_MARKER + '\n```json\n' +
-                              json.dumps({'check': check['id']}) + '\n```'})
+                      pointer = {'body': ROUND_MARKER + '\n```json\n' + json.dumps({'check': check['id']}) + '\n```'}
+                      if not carry:
+                          gh.call(f'/issues/{number}/comments', 'POST', pointer)
+                      if carry and missing:
+                          # Not reached while the stop above stands. No reviewer is built for a carry-over.
+                          raise ValueError('A carry-over calls no model, and a review is missing; this run stops')
                       reviews, failures = {f: e['review'] for f, e in envelopes.items()}, {}
                       with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
                           reviewers = {family: Review(gh, pr, files, discussion, prior, overrides, instructions, family, change_class)
@@ -5481,6 +5809,23 @@ jobs:
                       reconcile_obligations(gh, pr, envelopes, spend['candidates'])
                       accepted, limits = bounded_decision(state, envelopes, current_prior, current_discussion)
                       state['source_access_limitations'] = limits
+                      if carry:
+                          # The discussion was just read once more. The two reviews may no
+                          # longer meet the requirement, for instance because of a comment
+                          # posted since this run first read it. An override command may
+                          # have been posted since then too.
+                          late = (None if accepted else
+                                  'the reused reviews do not meet the review requirement for this head as it is now')
+                          if late is None and override_command_posted(gh, number):
+                              late = 'an override command has been posted on this pull request'
+                          if late:
+                              state.update(conclusion='action_required', summary=carry_over_refusal(late))
+                              record('decision.json', state)
+                              return
+                          # A later carry-over finds this decision through its pointer. A
+                          # run that carried nothing over leaves none.
+                          gh.call(f'/issues/{number}/comments', 'POST', pointer)
+                          state['carried_over'] = carried
                       if accepted:
                           conclusion = "success"
                           summary = "Both approved reviewers accepted this revision. When either family authored the change, only the other is an outside reviewer. This is informal review, not a formal proof."
@@ -5494,6 +5839,8 @@ jobs:
                               summary += "\nPrior completed reviews reused; see review-reuse.json and original run/check IDs."
                           if overrides:
                               summary += "\nCollaborator overrides apply; affected claims are NOT outside reviewed:\n" + json.dumps(overrides, indent=2)
+                          if carry:
+                              summary = carry_over_notice(state['carried_over']) + '\n' + summary
                       else:
                           summary = "At least one reviewer requests changes. Resolve the recorded findings; a favorable second report cannot override them."
                   current = gh.call(f"/pulls/{number}")
@@ -5636,8 +5983,45 @@ jobs:
               return result['sha']
 
 
+          # Seconds to wait before each further read of a run that GitHub has acknowledged
+          # and does not serve yet. Six answers at most are awaited, and the waits add up
+          # to one minute.
+          DISPATCH_READ_WAITS = (2, 4, 8, 16, 30)
+
+
+          def dispatched_run(gh, run_id):
+              """Read the run a dispatch returned, waiting while GitHub answers that it does not exist.
+
+              GitHub returns the new run's ID with the dispatch and can answer 404 for
+              that ID for some seconds afterwards. On 23 December 2026 (UTC) that failed
+              the job after three merges that had been made. The dispatch is never sent a
+              second time. This function reads again only after a 404. It raises any
+              other answer, and a 404 after the last wait, as before.
+
+              When finalization made the merge, the client itself first sends a read
+              again that failed in the way READ_RETRY_STATUSES describes, as it does for
+              every read of that step, so this function sees only what remains. A merge
+              command is carried out in the review step. There the client repeats
+              nothing, and this function sees every answer.
+              """
+              for wait in DISPATCH_READ_WAITS:
+                  try:
+                      return gh.call(f'/actions/runs/{run_id}')
+                  except RequestError as error:
+                      if error.status != 404:
+                          raise
+                  log(f'Dispatched run {run_id} is not readable yet; reading again after {wait}s')
+                  time.sleep(wait)
+              return gh.call(f'/actions/runs/{run_id}')
+
+
           def confirm_and_dispatch(gh, state, expected_merge):
-              """Confirm a direct merge once, then dispatch both existing main workflows."""
+              """Confirm a direct merge from one answer, then dispatch both existing main workflows.
+
+              The pull request is not polled until it reads as merged. In finalization
+              the client sends a failed read again, as it does for every read of that
+              step. After a merge command, in the review step, it does not.
+              """
               pr = gh.call(f"/pulls/{state['number']}")
               if pr['head']['sha'] != state['head'] or pr['base']['ref'] != 'main' or state['default'] != 'main':
                   raise RuntimeError('PR head or destination changed before merge confirmation')
@@ -5668,7 +6052,7 @@ jobs:
                       run_id = (result or {}).get('workflow_run_id')
                       if type(run_id) is not int or run_id <= 0:
                           raise RuntimeError('Dispatch did not return a run ID; reconcile Actions before retrying')
-                      run = gh.call(f'/actions/runs/{run_id}')
+                      run = dispatched_run(gh, run_id)
                       receipt['run'] = {k: run.get(k) for k in ('id', 'head_sha', 'head_branch', 'event', 'path', 'html_url', 'status')}
                       sha = run.get('head_sha')
                       if (run.get('id') != run_id or run.get('event') != 'workflow_dispatch' or
@@ -5741,8 +6125,10 @@ jobs:
               elif owner_lean_recorded(state):
                   # GitHub's deferred merge would act later without reading the record again.
                   raise RuntimeError('Merge withheld: required checks are not ready, and an acceptance that rests on '
-                                     'owner-attested Lean evidence is not left to deferred auto-merge. Post the same '
-                                     'command again when the checks have passed.')
+                                     'owner-attested Lean evidence is not left to deferred auto-merge. '
+                                     + ('No command started this carry-over: comment /protocol-b review'
+                                        if state.get('carried_over') else 'Post the same command again')
+                                     + ' when the checks have passed.')
               elif not current.get('auto_merge'):
                   # Only an explicit refusal permits the one readiness recheck. Transport
                   # failures and ambiguous partial GraphQL success are never replayed.
@@ -5849,6 +6235,8 @@ jobs:
                   display = {'accept': 'accepted', 'changes_requested': 'requested changes', 'incomplete': 'did not complete'}
                   rows += ['; '.join(name.capitalize()+': '+display.get(decision, decision)
                                     for name, decision in sorted(decisions.items()))+'.', '']
+              if state.get('carried_over'):
+                  rows += [carry_over_notice(state['carried_over']), '']
               if state.get('outside_admission'):
                   admission = state['outside_admission']
                   rows += ['Unattended outside attempt: '+admission.get('stage', 'review_started')+
@@ -5977,9 +6365,16 @@ jobs:
                   return
               state = json.loads(path.read_text(encoding='utf-8'))
               gh, app = start_clients()
+              # From here on a failed read can lose the publication of completed reviews,
+              # so each client sends a failed read again, up to twice. This repeat never
+              # sends a write.
+              gh.read_retries = app.read_retries = len(READ_RETRY_WAITS)
               current = gh.call(f"/pulls/{state['number']}")
               candidates = list(state.get('prior_candidates', []))
-              if state['conclusion'] != 'success':
+              if state['conclusion'] != 'success' and not state.get('carry_over_run'):
+                  # Not for a carry-over run, which nobody asked for a review. The check
+                  # it leaves without accepting lists no incomplete-review item, so it
+                  # offers nothing to override.
                   previous = trusted_reports(app, current, state['name'], state['check'])
                   ensure_scope_records(state, previous, candidates)
               reconcile_obligations(gh, current, state['reports'], candidates)
