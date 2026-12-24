@@ -214,8 +214,14 @@ PRs. The offset advances by eight per UTC hour, so a refused old PR cannot
 continually displace younger PRs. A full tenth page requires maintainer
 attention; an incomplete list is not used. All reads, including pagination,
 share a 120-call budget per wake. Admission shares a separate 240-call budget
-between the repository and App readers. These count API reads; GitHub reads are not automatically retried.
+between the repository and App readers. These count API reads. A GitHub read that fails here is not sent again;
+only finalization sends a failed read again, as [Failed reads at finalization](#failed-reads-at-finalization) says.
 Budget exhaustion stops admission.
+
+When no outside PR is due, the same wake can choose one collaborator's pull
+request in the Lean lane for a
+[carry-over](#carry-over-after-a-merge-of-the-default-branch). That choice has
+its own budget of 120 reads and writes nothing.
 
 The App records admission start and every refusal against the exact head.
 Refused heads are skipped. Failed or pending computations become eligible for
@@ -599,7 +605,14 @@ permissions, and it sends no environment secrets to the dispatched jobs.
 
 The dispatch uses GitHub API version `2026-03-10`, which returns the new run ID.
 The gate reads that exact run and records its `head_sha` alongside the confirmed
-merge commit. `main` may advance between merging and dispatching. In that case
+merge commit. GitHub can answer 404 for a new run for some seconds. On
+23 December 2026 (UTC) that failed the job after the merges of pull requests 217, 221
+and 224, although both workflows had started each time. The gate now reads the
+same run again while the answer is 404, after waits of 2, 4, 8, 16 and 30
+seconds, which is six reads at most. It never sends a dispatch a second time.
+Any other answer, and a 404 on the sixth read, is recorded in that workflow's
+receipt as before, and the job fails after the other workflow was attempted.
+`main` may advance between merging and dispatching. In that case
 the artifact records the difference; it does not pin, rewind, or claim to have
 tested the older commit. Both receiving workflows retain their existing
 concurrency and cancellation behavior. The Headline job checks the Lean
@@ -627,6 +640,27 @@ A failed one-shot merge readback also requires reconciliation before dispatch.
 See GitHub's [workflow-trigger rules](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/trigger-a-workflow),
 [dispatch API](https://docs.github.com/en/rest/actions/workflows#create-a-workflow-dispatch-event),
 and [merge endpoint](https://docs.github.com/en/rest/pulls/pulls#merge-a-pull-request).
+
+### Failed reads at finalization
+
+The finalization step publishes reviews that have already been paid for. One
+failed read there once lost the publication of a completed round. From the
+start of that step, each of its two GitHub clients sends a failed read again,
+at most twice, after 2 and then 5 seconds.
+
+- A read is a GET without a body, or the one fixed GraphQL query that asks
+  whether a comment was edited.
+- It is sent again only after HTTP 500, 502, 503 or 504, or when the request
+  failed without any HTTP status, as after a refused or reset connection or a
+  timeout. Every other answer is final.
+- No write is ever sent again. A POST, PATCH, PUT or DELETE, the merge, the
+  auto-merge mutation and a workflow dispatch are each sent once.
+
+Before finalization a GitHub request that fails is not sent again. That
+covers routing, admission, preparation and the review itself. The two waits
+of the preparation job read GitHub again every 30 seconds, until the runs
+they wait for finish or a time limit passes. A request that fails there ends
+the wait.
 
 ## Live-test scope and deferred cases
 
@@ -1156,7 +1190,10 @@ cite for such a package's tables.
 
 The preparation job, which holds no App or provider secret, now tries to supply
 that execution before the reviewers start. It is best effort: any step below
-can leave no completed run, and the review proceeds regardless.
+can leave no completed run, and the review proceeds regardless. It runs no
+checker for a
+[carry-over](#carry-over-after-a-merge-of-the-default-branch), which calls no
+reviewer.
 
 1. It lists the packages the pull request touches, both names of a rename
    included, that have `check_all.py` at the head. More than three is refused
@@ -1308,7 +1345,10 @@ count too. So does any path under a top folder that differs from `scripts` by
 letter case alone, such as `Scripts/other.py`, because item 3 below refuses
 every head that tracks one. The rule is as wide as the folders on purpose. A pull request
 that changes one comment in one script under `scripts/lean/` waits for a
-record, because the record names every one of these files. The review profile
+record, because the record names that script. A pull request that changes
+only a file named `README.md` under one of the folders is in the lane too. No
+record binds that file, so the record the pull request already has stays
+valid. The review profile
 is chosen as before, and every file in the pull request gets that profile's
 ordinary review.
 
@@ -1381,17 +1421,30 @@ withdraws a record for good.
    current tip, and the head contains it.
 2. **Build inputs.** The gate hashes one line `mode blob<TAB>path` for every
    file under three folders and for four root files, sorted by path. It
-   requires the record to carry the same folders, root files, file count and
-   SHA-256. The folders are `src/`, `comparator/` and `scripts/lean/`. The
-   root files are `lakefile.toml`, `lake-manifest.json`, `lean-toolchain` and
-   `openai-math.rev`. `lakefile.toml` names `src` and `comparator` as the
-   project's only source folders, and the scripts under `scripts/lean/` fetch
-   the library and run the project's own checks. No path under the folders is
-   left out. On 22 December 2026 the binding named 1,473 files. Each folder is
-   read as its own Git subtree, and an incomplete listing is refused. Every
-   folder and every root file must exist as what it is. A symbolic link, a
-   submodule, an entry that is neither a regular nor an executable file, or a
-   control character in a path is refused.
+   requires the record to carry the same folders, root files, unbound name,
+   file count and SHA-256. The folders are `src/`, `comparator/` and
+   `scripts/lean/`. The root files are `lakefile.toml`, `lake-manifest.json`,
+   `lean-toolchain` and `openai-math.rev`. `lakefile.toml` names `src` and
+   `comparator` as the project's only source folders, and the scripts under
+   `scripts/lean/` fetch the library and run the project's own checks. One
+   kind of path under the folders is left out: a regular file whose name is
+   exactly `README.md`, at any depth. The record carries that name in the
+   field `unbound_names`. On 23 December 2026 the default branch had three
+   such files, `src/README.md`, `comparator/README.md` and
+   `scripts/lean/README.md`, and the binding named the other 1,467 files.
+   Each folder is read as its own Git subtree, and an incomplete listing is
+   refused. Every folder and every root file must exist as what it is. A
+   symbolic link, a submodule, an entry that is neither a regular nor an
+   executable file, or a control character in a path is refused. That holds
+   for an entry named `README.md` too, so a link or a submodule cannot use the
+   name. Letter case counts, so `readme.md` is bound like any other file.
+
+   A file named `README.md` can be left out because of item 4. The staged tree
+   must be exactly the binding, so the folder that was built held no file of
+   that name, and a build that reads one fails there. A record therefore shows
+   a build that does not depend on these files, and a change to one needs no
+   new build. The gate refuses a record that was made while these files were
+   bound, with the reason that it binds its inputs by another rule.
 3. **Reserved names.** A head that tracks `lakefile.lean`, `openai-math` or
    `.lake` at the root is refused. Lake can read a `lakefile.lean` in place of
    `lakefile.toml`. `lakefile.toml` takes the library from `openai-math/lean`
@@ -1408,8 +1461,9 @@ withdraws a record for good.
    exactly the bound files, each with its Git mode, and nothing else from the
    repository. The record repeats the binding as `build.staged_tree`,
    recomputed from a walk of every file in that folder with no path left out,
-   so one extra file changes it. The gate refuses a record whose staged tree
-   is not the binding.
+   so one extra file changes it. A file named `README.md` is not a bound file,
+   so a staged tree that holds one is not the binding. The gate refuses a
+   record whose staged tree is not the binding.
 5. **Built commit.** The commit the record says it built must be readable
    through this repository, have the tree the record states, and have the
    same build inputs as the head. GitHub also serves a commit that exists
@@ -1442,7 +1496,8 @@ withdraws a record for good.
    request's changed files, and GitHub can serve another list while a run
    reads it. The base and the head cannot change. Before any reviewer is
    called, the gate lists every bound folder and root file at both commits.
-   The bound files that differ must be exactly the ones the list gives as
+   This listing includes the files named `README.md` that no record binds.
+   The files that differ must be exactly the ones the list gives as
    added or changed, and each of those rows must carry the blob the head has.
    The files that the base has and the head lacks must be exactly the ones
    the list gives as removed, or as the earlier name of a renamed file. A
@@ -1454,12 +1509,13 @@ withdraws a record for good.
 
 Three sets of files differ, and the record keeps them apart:
 
-- **Bound.** The binding names every file of the Lean project at the head.
+- **Bound.** The binding names every file of the Lean project at the head
+  except files named `README.md`.
   One of them is `scripts/lean/inputs.sha256`, the project's own list of
   source hashes. The binding therefore fixes that list, and the gate no
   longer pins or counts it separately.
 - **Listed.** `scripts/lean/inputs.sha256` lists most of the bound files with
-  their SHA-256, 1,445 of the 1,473 on 22 December 2026. The Headline job
+  their SHA-256, 1,442 of the 1,467 on 23 December 2026. The Headline job
   checks on a hosted runner that the sources at the head equal the list. That
   job compiles nothing, and its result is no build evidence.
 - **Compiled.** The attested build compiles the modules that the default
@@ -1521,8 +1577,10 @@ operator's attestation.
 
 ### When the gate reads the record again
 
-The gate reads the record when a review or an override starts. It repeats
-every check above before each later use of that decision:
+The gate reads the record when a review, an override or a carry-over starts.
+It compares the changed files with the two commits only at that point
+(item 9). At each of the following steps, it repeats the checks on the record
+(items 1 through 8):
 
 1. after the reviewers finish, before the decision;
 2. before an override is applied and its comment is posted;
@@ -1544,7 +1602,8 @@ changed registered statement file each end the acceptance. The check then
 fails with the reason, and nothing merges. At steps 5 and 6 the successful
 check already exists, so the gate withdraws it. The check keeps its
 decisions, its conclusion becomes a failure, and its summary begins with the
-reason. A new acceptance needs a valid record and a new review command.
+reason. A new acceptance of that head needs a valid record and a new review
+command. A later head can be accepted by the carry-over of the next section.
 
 A request that GitHub refuses fails the run and decides nothing about the
 record. A reading that comes back incomplete is treated differently. After a
@@ -1565,6 +1624,106 @@ The gate never asks GitHub for a deferred merge in this lane, because GitHub
 would merge later without reading the record. If the required checks are not
 ready at the merge, the gate stops, and the same command is posted again once
 they have passed.
+
+### Carry-over after a merge of the default branch
+
+A moved default branch ends an acceptance in this lane, because item 1
+requires the head to contain the current tip. The contributor then merges the
+default branch into the pull request, and that makes a new head. When the
+merge changed nothing that was reviewed or built, the gate decides the new
+head by itself. It needs no review command and calls no model. This is a
+carry-over.
+
+**What starts it.** A completed run of Research checks or Headline, or the
+hourly schedule. The routing job first looks for an outside contributor's
+pull request, as before. If it chooses none, it looks at up to eight open pull
+requests: first any whose head the completed run built, then the rotating
+window that the unattended lane uses. It writes nothing and spends at most 120
+reads. A request that GitHub refuses or a spent budget chooses nothing. It
+also chooses nothing while a review command or a manually dispatched run of
+this workflow is queued or running anywhere in the repository. Otherwise it
+chooses the first pull request for which all of this holds:
+
+- it is open, is not a draft and targets the default branch, and its author
+  has write access;
+- its head has no review check from the required App;
+- a round pointer comment on it names a recorded decision, and the newest
+  decision so named holds a completed review by each reviewer whose reuse
+  binding names the diff that the pull request has now;
+- its changed files are listed in full and touch the Lean project;
+- every other required check has passed on its head.
+
+This choice spares runs that could carry nothing over. It decides nothing.
+The review job reads everything again.
+
+A run that a pull request event starts is not a carry-over. It follows the
+automatic path, and the review check it leaves on the head ends the matter
+here like any other. Each of the 153 runs of this workflow that a pull request
+event started from 17 to 23 December 2026 (UTC) ended as a startup failure,
+before any job. In that state a new head has no review check until a command
+or one of the two events above brings the gate to it.
+
+Between the routing job and the review job, the preparation job runs as for
+every routed pull request. It dispatches no contribution package checker for
+a pull request chosen this way, because no reviewer would read the result.
+
+**What the review job does.** It first checks three things again: the head
+has no review check from the App, the changed files are listed in full and
+touch the Lean project, and every other required check has passed. If one
+fails it writes nothing, so a later run can still decide. Otherwise it
+creates the check and follows the path of a collaborator's
+`/protocol-b review`, except that it calls no model, never uses the editorial
+rule, and accepts only under the conditions below. It reads the record for
+this head (items 1 through 8), compares the changed files (item 9), and
+chooses the completed reviews by the rules of
+[Review continuity](#review-continuity-and-source-access-limitations). It
+accepts only when all of this holds:
+
+1. No decision that the App recorded for this pull request applied an
+   override. No comment on the pull request is an override command, whoever
+   wrote it and whichever head it names.
+2. A completed, accepting review by each reviewer can be reused for this head.
+   That needs the same workflow file and reviewer instructions, and a reuse
+   binding that holds: the pull request's diff, the passages the reviewer read
+   and the files bound whole are unchanged.
+3. No reviewer has to answer new discussion or an earlier finding first.
+4. Both reviews are saved in one earlier decision of the App for this pull
+   request. That decision applied no override, and it used a Lean record.
+5. The record read now is that same record with the same inputs. Every field
+   of its identity equals the earlier decision's, except the head and the
+   base of the pull request. The comment, the record's SHA-256, the built
+   commit, the input hash, the pins, the theorems and the tool hashes are
+   therefore equal, and no bound file differs between the earlier head and
+   this one.
+6. The two reviews meet the review requirement for this head when the gate
+   reads the discussion once more before deciding.
+
+The earlier decision need not be a successful check. When the default branch
+moved during a round, that round's check failed for this reason, and it still
+holds the two completed reviews.
+
+If a condition fails, the check reads "No acceptance was carried over to this
+head" with the reason, and a collaborator may comment `/protocol-b review`.
+The other stops of this lane read as they do after a review command.
+Finalization treats such a check like every other check that does not accept.
+It lists each absent review as an incomplete-review item, and an earlier
+blocking finding that nothing has resolved makes the check a failure. The gate
+decides a head this way at most once: any review check on the head ends it,
+whatever that check says. A record posted later does not bring the gate back
+to that head.
+
+An acceptance by carry-over follows the ordinary path from there. The gate
+reads the record again before the decision, before the check is published and
+at merge readiness, and it merges only a head that contains the default
+branch's current tip. The check summary, the round summary comment and the
+saved decision say that no model was called, and name the earlier check and
+the head it decided. The saved round marker has the trigger `carry-over` and
+counts as no round.
+
+What a carry-over does not show: what the default branch brought in outside
+the pull request's diff was not reviewed here. The same is true of a review
+command that reuses both reviews. A pull request for which GitHub did not
+serve every patch has no reuse binding, so nothing is carried over for it.
 
 ### Rules retired with the old layout
 
@@ -1598,7 +1757,11 @@ A record names the head it was posted for, but the gate accepts it by build
 inputs. A push that changes only files outside the Lean project, or a merge of
 the default branch that changes no bound file, needs no new build and no new
 comment. Any change to a bound file voids the record. That includes a comment
-in a script under `scripts/lean/` and a document under `src/`.
+in a script under `scripts/lean/` and a document under `src/` such as
+`src/NOTICE`. A change to a file named `README.md` does not void the record,
+because no record binds it. The pull request that makes it is still in the
+lane, needs a valid record for its head, and gets the ordinary review of every
+changed file.
 
 A record carries the number of its pull request, so a comment copied from
 another pull request is refused. One run can still back a record on each of
@@ -1699,8 +1862,13 @@ item, as the reviewers' instructions say for every pull request.
 1. Fetch the head by commit ID. Check the pins before running anything from
    the pull request.
 2. Stage a tree that holds exactly the files the binding names, each with
-   its Git mode. Walk every file in the staged folder, leave no path out,
-   compute the binding from that walk and record it as `build.staged_tree`.
+   its Git mode. Stage no file named `README.md` from the three folders. Walk
+   every file in the staged folder and leave no path out. The walk counts a
+   `README.md` like any other file, so a staged one changes the result.
+   Compute the file count and the hash from that walk and record them as
+   `build.staged_tree`. A program of the project that requires a `README.md`,
+   as `scripts/lean/check_source.py` does, cannot pass inside the staged
+   tree.
 3. Build offline, as an unprivileged user, against a disposable copy of the
    frozen library. Require zero rebuilt library modules, an identical
    library tree afterwards, and no missing or changed patched file.
@@ -1725,6 +1893,11 @@ validator say.
 - One machine and one operator produce the records. A larger hosted runner
   that writes the same record format can replace the attestation. The gate
   would then verify a workflow run in place of an admin's comment.
+- A record shows nothing about a file named `README.md`. The attested build
+  ran in a folder without one. As far as these files go, a build of a full
+  checkout can differ from it only if some file of the project reads a
+  `README.md` and still succeeds without it. The reviewers inspect every
+  changed hunk of the Lean project for such effects, and no record does.
 - Every change to a bound file needs a new build and a new record. On
   22 December 2026 the offline build of 1,437 project modules against the
   frozen library took 24 minutes on the owner's machine, and the independent
@@ -1738,12 +1911,13 @@ validator say.
   Lean project alone gets the standard context budget of 400,000 estimated
   tokens for each reviewer. Changed Lean files that do not fit within it end
   in an incomplete-scope item, and the round does not accept.
-- The folders, the root files, the reserved names, the pin locations and the
+- The folders, the root files, the unbound name, the reserved names, the pin
+  locations and the
   targets are constants in the gate. A change of layout or a new theorem needs
   a gate change first, with its own review.
 - Whether the lane applies is decided from GitHub's list of the pull
   request's changed files, and the reviewers are given that list. For the
-  files a record binds, the gate compares the list with the base and the head
+  files of the Lean project, the gate compares the list with the base and the head
   before any reviewer is called, as item 9 of "What the gate checks"
   describes. A list that names no file of the Lean project does not enter the
   lane and is not compared, and no path outside the Lean project is compared.
